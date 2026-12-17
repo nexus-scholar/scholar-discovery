@@ -243,7 +243,7 @@ func TestFetchSendsPagingAndNormalizesRecords(t *testing.T) {
 		first.Title != "Multispectral weed segmentation" || first.Year == nil || *first.Year != 2024 ||
 		first.Abstract != "Weeds are segmented from UAV imagery." || first.Venue != "Remote Sensing 12 (2024)" ||
 		first.Type != "preprint" || len(first.Authors) != 2 || first.Authors[0] != "Ada Rossi" ||
-		first.Authors[1] != "Bo Chen" || !first.OpenAccess || first.URL != "http://arxiv.org/abs/2401.00001v2" {
+		first.Authors[1] != "Bo Chen" || first.OpenAccess == nil || !*first.OpenAccess || first.URL != "http://arxiv.org/abs/2401.00001v2" {
 		t.Fatalf("unexpected record: %+v", first)
 	}
 	second := batch.Records[1]
@@ -453,7 +453,7 @@ func TestDescriptorDeclaresHonestCapabilities(t *testing.T) {
 	if !caps.Search || !caps.BooleanOperators || !caps.FieldedSearch || !caps.OpenAccessFilter {
 		t.Fatalf("unexpected capabilities: %+v", caps)
 	}
-	if caps.YearRange || caps.LanguageFilter || caps.ResolveByDOI {
+	if caps.YearRange || caps.LanguageFilter || caps.ResolveByDOI || !caps.ResolveByID {
 		t.Fatalf("capabilities overclaim provider filters: %+v", caps)
 	}
 	if caps.MaxPageSize != maxPageSize || caps.MaxRecords != discovery.GlobalCeiling {

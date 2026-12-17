@@ -61,7 +61,18 @@ func main() {
 
 Configure the engine's concurrency, retry attempts, retry delay and record ceiling using its fields. Configure HTTP clients, credentials, contact email and per-provider request intervals through `providers.Config`. Rate limiting is local to the configured clients and does not coordinate across processes. Respect each provider's terms and published limits.
 
+For PubMed, `providers.Config.PubMedAPIKey` supplies an NCBI API-key lookup sent as `api_key` on ESearch/EFetch (3 requests per second keyless, 10 per second with a key); the default pacing stays at the keyless 333ms interval unless overridden via `Intervals`. NCBI expects the `tool` and contact email sent with E-utilities requests to be registered, so applications using `pubmed.Config` directly should set `Tool` (default `NexusScholar`) and `ContactEmail` to their registered values.
+
 Register custom implementations of `discovery.Provider` with `discovery.NewRegistry` or `Registry.Register`. Optional provider capabilities include identifier resolution and citation retrieval. `discovery.NewFake` provides an offline provider for tests.
+
+## Provider credentials and budgets
+
+- **OpenAlex:** without an API key, requests share a $0.10/day budget across the caller's IP address — too small for production use. A free key gets its own $1/day budget and can be created programmatically via `POST https://api.openalex.org/api-keys`. Set a key lookup through `providers.Config.OpenAlexAPIKey`; the OpenAlex descriptor reports `Credential: "present"` with a key and `"keyless_shared_budget"` without one.
+- **Semantic Scholar:** a key is strongly recommended — the shared keyless pool throttles requests with HTTP 429 responses. Set a key lookup through `providers.Config.SemanticScholarAPIKey`.
+
+## Crossref cursor paging
+
+Since August 2026 Crossref requires every cursor follow-up request to resend all original parameters, returns a different `next-cursor` per page, and rejects cursors combined with `issued`/`published` sorting. The Crossref adapter rebuilds its full parameter set (`query`, `filter`, `rows`, `select`, and configured `mailto`) on every fetch, follows each page's `next-cursor`, and never sends a sort, so no caller change is needed.
 
 ## Current limitations
 

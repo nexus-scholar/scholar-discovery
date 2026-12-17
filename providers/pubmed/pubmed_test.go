@@ -275,7 +275,7 @@ func TestFetchSendsBothCallsAndNormalizesRecords(t *testing.T) {
 	if first.Provider != Key || first.ProviderID != "111" || first.DOI != "10.1000/abc" ||
 		first.Title != "Multispectral weed segmentation" || first.Year == nil || *first.Year != 2023 ||
 		first.Abstract != "BACKGROUND: Weeds are hard to segment. RESULTS: UAV imagery improved accuracy." ||
-		first.Venue != "Journal of Weed Science" || first.Type != "Journal Article" || first.OpenAccess ||
+		first.Venue != "Journal of Weed Science" || first.Type != "Journal Article" || first.OpenAccess != nil ||
 		len(first.Authors) != 3 || first.Authors[0] != "Ada Rossi" || first.Authors[1] != "B Chen" || first.Authors[2] != "Weed Consortium" ||
 		first.URL != "https://pubmed.ncbi.nlm.nih.gov/111/" {
 		t.Fatalf("unexpected record: %+v", first)
@@ -285,6 +285,70 @@ func TestFetchSendsBothCallsAndNormalizesRecords(t *testing.T) {
 		second.Venue != "Old Journal" || second.Abstract != "" || second.Type != "Review" ||
 		len(second.Authors) != 1 || second.Authors[0] != "Sam Solo" {
 		t.Fatalf("unexpected record: %+v", second)
+	}
+}
+
+func TestFetchSendsAPIKeyAndToolWhenConfigured(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		apiKey         func() string
+		tool           string
+		wantKey        string
+		wantTool       string
+		wantCredential string
+	}{
+		{"api key and tool override", func() string { return "test-key" }, "MyRegisteredTool", "test-key", "MyRegisteredTool", "present"},
+		{"no api key uses default tool", nil, "", "", "NexusScholar", "not_required"},
+		{"blank api key and tool are treated as unset", func() string { return "  " }, "  ", "", "NexusScholar", "not_required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var searchSeen, fetchSeen url.Values
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/esearch.fcgi":
+					searchSeen = r.URL.Query()
+					_, _ = w.Write([]byte(searchFixture))
+				case "/efetch.fcgi":
+					fetchSeen = r.URL.Query()
+					_, _ = w.Write([]byte(detailsFixture))
+				}
+			}))
+			defer server.Close()
+
+			provider := New(Config{
+				Enabled: true, BaseURL: server.URL, APIKey: tc.apiKey, Tool: tc.tool,
+				ContactEmail: func() string { return "lab@example.org" },
+			})
+			if credential := provider.Describe().Credential; credential != tc.wantCredential {
+				t.Fatalf("descriptor credential = %q, want %q", credential, tc.wantCredential)
+			}
+			translated, err := provider.Translate(discovery.Query{Concepts: []discovery.Concept{{Terms: []string{"weed"}}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantKey != "" {
+				for _, param := range translated.Params {
+					if param.Value == tc.wantKey {
+						t.Fatalf("api key leaked into translated params: %+v", translated.Params)
+					}
+				}
+			}
+			if _, err := provider.Fetch(context.Background(), translated, discovery.Cursor{}, 10); err != nil {
+				t.Fatal(err)
+			}
+			for name, seen := range map[string]url.Values{"esearch": searchSeen, "efetch": fetchSeen} {
+				if seen.Get("tool") != tc.wantTool || seen.Get("email") != "lab@example.org" {
+					t.Fatalf("%s params = %v, want tool %q", name, seen, tc.wantTool)
+				}
+				if tc.wantKey == "" {
+					if seen.Has("api_key") {
+						t.Fatalf("%s sent api_key %q without a configured key", name, seen.Get("api_key"))
+					}
+				} else if seen.Get("api_key") != tc.wantKey {
+					t.Fatalf("%s api_key = %q, want %q", name, seen.Get("api_key"), tc.wantKey)
+				}
+			}
+		})
 	}
 }
 
@@ -598,7 +662,7 @@ func TestDescriptorDeclaresHonestCapabilities(t *testing.T) {
 		t.Fatalf("unexpected identity: %+v", descriptor)
 	}
 	caps := New(Config{Enabled: true}).Describe().Capabilities
-	if !caps.Search || !caps.BooleanOperators || !caps.FieldedSearch || !caps.YearRange || !caps.CursorPaging || !caps.ResolveByDOI {
+	if !caps.Search || !caps.BooleanOperators || !caps.FieldedSearch || !caps.YearRange || !caps.CursorPaging || !caps.ResolveByDOI || !caps.ResolveByID {
 		t.Fatalf("unexpected capabilities: %+v", caps)
 	}
 	if caps.LanguageFilter || caps.OpenAccessFilter {

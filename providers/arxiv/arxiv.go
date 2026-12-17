@@ -73,7 +73,7 @@ func (p *Provider) Describe() discovery.Descriptor {
 		Credential: "not_required",
 		Capabilities: discovery.Capabilities{
 			Search: true, BooleanOperators: true, FieldedSearch: true, YearRange: false,
-			LanguageFilter: false, OpenAccessFilter: true, CursorPaging: true, ResolveByDOI: false,
+			LanguageFilter: false, OpenAccessFilter: true, CursorPaging: true, ResolveByDOI: false, ResolveByID: true,
 			MaxPageSize: maxPageSize, MaxRecords: discovery.GlobalCeiling,
 		},
 	}
@@ -208,9 +208,10 @@ func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQue
 	}
 }
 
-// Resolve supports arXiv identifiers through id_list. The engine exposes
-// known-item lookups only when ResolveByDOI is set, so this adapter is reached
-// directly rather than through the engine's DOI-gated Resolve.
+// Resolve supports arXiv identifiers through id_list. It declares
+// ResolveByID (not ResolveByDOI), so Engine.Resolve serves ProviderID
+// lookups and refuses DOI-only ones; a DOI supplied alongside an arXiv
+// identifier is ignored in favour of the identifier.
 func (p *Provider) Resolve(ctx context.Context, id discovery.Identifier) (discovery.Record, error) {
 	normalized := normalizeID(id.ProviderID)
 	if normalized == "" {
@@ -328,8 +329,10 @@ func (e atomEntry) record() discovery.Record {
 	record := discovery.Record{
 		Provider: Key, ProviderID: arxivID(e.ID), Title: collapse(e.Title),
 		DOI: discovery.NormalizeDOI(e.DOI), Abstract: collapse(e.Summary),
-		Authors: []string{}, OpenAccess: true, Type: "preprint",
+		Authors: []string{}, Type: "preprint",
 	}
+	openAccess := true
+	record.OpenAccess = &openAccess
 	for _, author := range e.Authors {
 		if name := collapse(author.Name); name != "" {
 			record.Authors = append(record.Authors, name)

@@ -44,10 +44,10 @@ func (p *Provider) Describe() discovery.Descriptor {
 		Key: Key, Label: "OpenAlex", Version: "openalex-v1",
 		Available:  p.config.Enabled,
 		Purposes:   []string{discovery.PurposeHarvest, discovery.PurposeExploratory, discovery.PurposeRecall},
-		Credential: "not_required",
+		Credential: "keyless_shared_budget",
 		Capabilities: discovery.Capabilities{
 			Search: true, BooleanOperators: true, FieldedSearch: true, YearRange: true,
-			LanguageFilter: true, OpenAccessFilter: true, CursorPaging: true, ResolveByDOI: true,
+			LanguageFilter: true, OpenAccessFilter: true, CursorPaging: true, ResolveByDOI: true, ResolveByID: true,
 			References: true, Citations: true,
 			MaxPageSize: 100, MaxRecords: discovery.GlobalCeiling,
 		},
@@ -243,7 +243,10 @@ func (w openAlexWork) record() discovery.Record {
 	if record.URL == "" && record.DOI != "" {
 		record.URL = "https://doi.org/" + record.DOI
 	}
-	record.OpenAccess = w.OpenAccess != nil && w.OpenAccess.IsOA
+	if w.OpenAccess != nil {
+		isOA := w.OpenAccess.IsOA
+		record.OpenAccess = &isOA
+	}
 	if record.ProviderID == "" {
 		record.ProviderID = record.DOI
 	}

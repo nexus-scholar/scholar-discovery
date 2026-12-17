@@ -184,6 +184,14 @@ func (e *Engine) planLeg(provider Provider, key, purpose string, query Query, li
 // Resolve performs an optional known-item lookup through one registered
 // provider. Adapters without identifier support are refused by capability
 // rather than silently returning an empty result.
+//
+// Gating follows the identifier supplied: a DOI lookup requires
+// ResolveByDOI and a provider-ID lookup requires ResolveByID. When both
+// identifiers are supplied the adapter's own precedence decides which one
+// it acts on (for example arXiv prefers its identifier and PubMed prefers
+// the DOI), so the engine admits the call when either supplied identifier
+// is supported rather than refusing a lookup the adapter can serve by
+// using that identifier and ignoring the other.
 func (e *Engine) Resolve(ctx context.Context, providerKey string, id Identifier) (Record, error) {
 	if e == nil || e.Registry == nil {
 		return Record{}, &ProviderError{Provider: providerKey, Code: CodeBadRequest, Message: "no search providers are configured"}
@@ -193,7 +201,17 @@ func (e *Engine) Resolve(ctx context.Context, providerKey string, id Identifier)
 		return Record{}, &ProviderError{Provider: providerKey, Code: CodeBadRequest, Message: "unknown provider"}
 	}
 	resolver, ok := provider.(Resolver)
-	if !ok || !provider.Describe().Capabilities.ResolveByDOI {
+	if !ok {
+		return Record{}, &ProviderError{Provider: providerKey, Code: CodeBadRequest, Message: "provider does not support identifier lookups"}
+	}
+	capabilities := provider.Describe().Capabilities
+	hasDOI := NormalizeDOI(id.DOI) != ""
+	hasID := strings.TrimSpace(id.ProviderID) != ""
+	switch {
+	case !hasDOI && !hasID:
+		return Record{}, &ProviderError{Provider: providerKey, Code: CodeBadRequest, Message: "provide a DOI or provider identifier"}
+	case (hasDOI && capabilities.ResolveByDOI) || (hasID && capabilities.ResolveByID):
+	default:
 		return Record{}, &ProviderError{Provider: providerKey, Code: CodeBadRequest, Message: "provider does not support identifier lookups"}
 	}
 	record, err := resolver.Resolve(ctx, id)

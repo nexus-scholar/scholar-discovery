@@ -42,6 +42,19 @@ func TestBioRxivIsRegisteredButNotADefaultProvider(t *testing.T) {
 	}
 }
 
+func TestPubMedAPIKeyIsWiredThroughProvidersConfig(t *testing.T) {
+	registry := New(Config{PubMedAPIKey: func() string { return "test-key" }})
+	for _, descriptor := range registry.Descriptors() {
+		if descriptor.Key == "pubmed" {
+			if descriptor.Credential != "present" {
+				t.Fatalf("pubmed credential = %q, want present", descriptor.Credential)
+			}
+			return
+		}
+	}
+	t.Fatal("pubmed provider was not registered")
+}
+
 func TestBudgetedClientsAreIsolatedFromEachOtherAndTheCaller(t *testing.T) {
 	base := &http.Client{}
 	first := budgeted(base, time.Second)

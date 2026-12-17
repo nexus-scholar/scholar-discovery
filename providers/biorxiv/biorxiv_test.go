@@ -149,7 +149,7 @@ func TestFetchSendsDateWindowAndCursorAndNormalizesRecords(t *testing.T) {
 	if record.Provider != Key || record.ProviderID != "10.1101/2024.01.02.123456" ||
 		record.DOI != "10.1101/2024.01.02.123456" || record.Title != "Weed segmentation from UAV imagery" ||
 		record.Abstract != "Multispectral mapping." || record.Year == nil || *record.Year != 2024 ||
-		record.Venue != "bioRxiv plant biology" || record.Type != "preprint" || !record.OpenAccess ||
+		record.Venue != "bioRxiv plant biology" || record.Type != "preprint" || record.OpenAccess == nil || !*record.OpenAccess ||
 		len(record.Authors) != 2 || record.Authors[0] != "Ada Rossi" || record.Authors[1] != "Bo Chen" ||
 		record.URL != "https://www.biorxiv.org/content/10.1101/2024.01.02.123456v2" {
 		t.Fatalf("unexpected record: %+v", record)
@@ -496,7 +496,7 @@ func TestDescriptorDeclaresHonestCapabilities(t *testing.T) {
 		t.Fatalf("unexpected identity: %+v", descriptor)
 	}
 	caps := New(Config{Enabled: true}).Describe().Capabilities
-	if !caps.Search || !caps.YearRange || !caps.OpenAccessFilter || !caps.CursorPaging || !caps.ResolveByDOI {
+	if !caps.Search || !caps.YearRange || !caps.OpenAccessFilter || !caps.CursorPaging || !caps.ResolveByDOI || !caps.ResolveByID {
 		t.Fatalf("declared capabilities are incomplete: %+v", caps)
 	}
 	if caps.BooleanOperators || caps.FieldedSearch || caps.LanguageFilter {

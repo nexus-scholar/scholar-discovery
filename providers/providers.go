@@ -31,6 +31,7 @@ const (
 	crossrefInterval = 250 * time.Millisecond
 	// NCBI allows 3 requests per second per IP without an API key (10 with
 	// one), so one request every 333ms stays inside the anonymous budget.
+	// Callers supplying a PubMed API key may override this via Intervals.
 	pubmedInterval = 333 * time.Millisecond
 	// bioRxiv documents no rate limit. A local-filter scan can issue dozens of
 	// pages per Fetch, so pace it like the anonymous NCBI budget: one request
@@ -42,8 +43,12 @@ const (
 // installation settings applies without restarting the process. Presence is
 // reported by the adapters, never the value.
 type Config struct {
-	Live                  bool
-	OpenAlexAPIKey        func() string
+	Live           bool
+	OpenAlexAPIKey func() string
+	PubMedAPIKey   func() string
+	// PubMedTool is the E-utilities tool name sent to NCBI. NCBI expects
+	// tool to be a registered value; empty uses the adapter default.
+	PubMedTool            string
 	SemanticScholarAPIKey func() string
 	ContactEmail          func() string
 	HTTPClient            *http.Client
@@ -76,7 +81,7 @@ func New(config Config) *discovery.Registry {
 			Enabled: config.Live, HTTPClient: budgeted(config.HTTPClient, interval("arxiv", arxivInterval)),
 		}),
 		pubmed.New(pubmed.Config{
-			Enabled: config.Live, ContactEmail: config.ContactEmail,
+			Enabled: config.Live, APIKey: config.PubMedAPIKey, Tool: config.PubMedTool, ContactEmail: config.ContactEmail,
 			HTTPClient: budgeted(config.HTTPClient, interval("pubmed", pubmedInterval)),
 		}),
 		// bioRxiv is registered last and opts out of the implicit plan; it

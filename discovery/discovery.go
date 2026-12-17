@@ -254,19 +254,23 @@ type Cursor struct {
 }
 
 type Record struct {
-	Provider    string   `json:"provider"`
-	ProviderID  string   `json:"provider_id"`
-	Title       string   `json:"title"`
-	DOI         string   `json:"doi,omitempty"`
-	Year        *int     `json:"year,omitempty"`
-	Authors     []string `json:"authors"`
-	Abstract    string   `json:"abstract,omitempty"`
-	Venue       string   `json:"venue,omitempty"`
-	Type        string   `json:"type,omitempty"`
-	OpenAccess  bool     `json:"open_access"`
-	URL         string   `json:"url,omitempty"`
-	Duplicate   bool     `json:"duplicate,omitempty"`
-	DuplicateOf string   `json:"duplicate_of,omitempty"`
+	Provider   string   `json:"provider"`
+	ProviderID string   `json:"provider_id"`
+	Title      string   `json:"title"`
+	DOI        string   `json:"doi,omitempty"`
+	Year       *int     `json:"year,omitempty"`
+	Authors    []string `json:"authors"`
+	Abstract   string   `json:"abstract,omitempty"`
+	Venue      string   `json:"venue,omitempty"`
+	Type       string   `json:"type,omitempty"`
+	// OpenAccess is tri-state: nil means unknown (the provider made no access
+	// claim), while a non-nil pointer is the provider's answer (true = open
+	// access, false = not open access). It marshals as explicit null when
+	// unknown, so a missing value is never fabricated as false.
+	OpenAccess  *bool  `json:"open_access"`
+	URL         string `json:"url,omitempty"`
+	Duplicate   bool   `json:"duplicate,omitempty"`
+	DuplicateOf string `json:"duplicate_of,omitempty"`
 }
 
 type Batch struct {
@@ -291,6 +295,7 @@ type Capabilities struct {
 	OpenAccessFilter bool `json:"open_access_filter"`
 	CursorPaging     bool `json:"cursor_paging"`
 	ResolveByDOI     bool `json:"resolve_by_doi"`
+	ResolveByID      bool `json:"resolve_by_id"`
 	References       bool `json:"references"`
 	Citations        bool `json:"citations"`
 	MaxPageSize      int  `json:"max_page_size"`

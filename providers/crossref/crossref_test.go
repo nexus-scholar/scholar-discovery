@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -157,6 +158,80 @@ func TestFetchStopsPagingOnAShortPage(t *testing.T) {
 	}
 }
 
+// Crossref's Aug 2026 cursor rules require every follow-up request to
+// resend all original parameters and use that page's next-cursor.
+func TestFetchCursorPagesResendAllOriginalParams(t *testing.T) {
+	page := func(nextCursor string, dois ...string) string {
+		items := make([]string, len(dois))
+		for i, doi := range dois {
+			items[i] = fmt.Sprintf(`{"DOI":%q,"title":["Paper"]}`, doi)
+		}
+		return fmt.Sprintf(`{"message":{"total-results":5,"next-cursor":%q,"items":[%s]}}`, nextCursor, strings.Join(items, ","))
+	}
+	var requests []url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		requests = append(requests, query)
+		switch query.Get("cursor") {
+		case "*":
+			_, _ = w.Write([]byte(page("page-2-token", "10.1/one", "10.1/two")))
+		case "page-2-token":
+			_, _ = w.Write([]byte(page("page-3-token", "10.1/three", "10.1/four")))
+		case "page-3-token":
+			// A short final page ends paging despite a next-cursor.
+			_, _ = w.Write([]byte(page("page-4-token", "10.1/five")))
+		default:
+			t.Errorf("unexpected cursor %q", query.Get("cursor"))
+			_, _ = w.Write([]byte(page("")))
+		}
+	}))
+	defer server.Close()
+
+	provider := New(Config{Enabled: true, Mailto: func() string { return "lab@example.org" }, BaseURL: server.URL})
+	translated, err := provider.Translate(queryFixture())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor := discovery.Cursor{}
+	records := 0
+	for i := 0; i < 10; i++ {
+		batch, err := provider.Fetch(context.Background(), translated, cursor, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records += len(batch.Records)
+		if !batch.HasMore {
+			break
+		}
+		cursor = batch.Next
+		if i == 9 {
+			t.Fatal("cursor walk did not terminate")
+		}
+	}
+	if records != 5 {
+		t.Fatalf("records = %d, want 5 across three pages", records)
+	}
+	wantCursors := []string{"*", "page-2-token", "page-3-token"}
+	if len(requests) != len(wantCursors) {
+		t.Fatalf("requests = %d, want %d cursor pages: %v", len(requests), len(wantCursors), requests)
+	}
+	for i, seen := range requests {
+		if seen.Get("cursor") != wantCursors[i] {
+			t.Fatalf("request %d cursor = %q, want per-page %q", i, seen.Get("cursor"), wantCursors[i])
+		}
+		if seen.Get("query") != "weed segmentation weed mapping uav" ||
+			seen.Get("filter") != "from-pub-date:2015-01-01,until-pub-date:2024-12-31" ||
+			seen.Get("rows") != "2" ||
+			seen.Get("select") != "DOI,title,author,issued,abstract,container-title,type,URL" ||
+			seen.Get("mailto") != "lab@example.org" {
+			t.Fatalf("request %d did not repeat all original params: %v", i, seen)
+		}
+		if seen.Get("sort") != "" {
+			t.Fatalf("request %d sent sort %q, which Crossref rejects with cursors", i, seen.Get("sort"))
+		}
+	}
+}
+
 func TestFetchMapsFailuresAndMalformedEnvelopes(t *testing.T) {
 	statusServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -208,6 +283,9 @@ func TestDescriptorReportsDisabledAndApproximateSearch(t *testing.T) {
 	raw, err := json.Marshal(descriptor.Capabilities)
 	if err != nil || !strings.Contains(string(raw), `"boolean_operators":false`) || !strings.Contains(string(raw), `"language_filter":false`) {
 		t.Fatalf("capability contract changed: %s %v", raw, err)
+	}
+	if caps := descriptor.Capabilities; !caps.ResolveByDOI || caps.ResolveByID {
+		t.Fatalf("resolve capabilities = %+v, want DOI only", caps)
 	}
 }
 

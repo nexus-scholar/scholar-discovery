@@ -56,7 +56,7 @@ func (p *Provider) Describe() discovery.Descriptor {
 		Credential: "not_required",
 		Capabilities: discovery.Capabilities{
 			Search: true, BooleanOperators: true, FieldedSearch: false, YearRange: true,
-			LanguageFilter: false, OpenAccessFilter: true, CursorPaging: true, ResolveByDOI: true,
+			LanguageFilter: false, OpenAccessFilter: true, CursorPaging: true, ResolveByDOI: true, ResolveByID: false,
 			References: true, Citations: true,
 			MaxPageSize: 1000, MaxRecords: discovery.GlobalCeiling,
 		},
@@ -213,7 +213,7 @@ type paper struct {
 	Abstract         string         `json:"abstract"`
 	Venue            string         `json:"venue"`
 	Year             int            `json:"year"`
-	IsOpenAccess     bool           `json:"isOpenAccess"`
+	IsOpenAccess     *bool          `json:"isOpenAccess"`
 	OpenAccessPDF    *openAccessPDF `json:"openAccessPdf"`
 	PublicationTypes []string       `json:"publicationTypes"`
 	Authors          []author       `json:"authors"`
@@ -237,8 +237,16 @@ func (item paper) record() discovery.Record {
 		Title: strings.TrimSpace(item.Title), DOI: discovery.NormalizeDOI(item.ExternalIDs.DOI),
 		Authors: []string{}, Abstract: strings.TrimSpace(item.Abstract),
 		Venue: strings.TrimSpace(item.Venue), Type: first(item.PublicationTypes),
-		OpenAccess: item.IsOpenAccess || (item.OpenAccessPDF != nil && strings.TrimSpace(item.OpenAccessPDF.URL) != ""),
-		URL:        strings.TrimSpace(item.URL),
+		URL: strings.TrimSpace(item.URL),
+	}
+	hasPDF := item.OpenAccessPDF != nil && strings.TrimSpace(item.OpenAccessPDF.URL) != ""
+	switch {
+	case hasPDF || (item.IsOpenAccess != nil && *item.IsOpenAccess):
+		open := true
+		record.OpenAccess = &open
+	case item.IsOpenAccess != nil:
+		open := false
+		record.OpenAccess = &open
 	}
 	if item.Year > 0 {
 		year := item.Year

@@ -102,10 +102,11 @@ func TestFetchSendsTranslatedFiltersAndNormalizesRecords(t *testing.T) {
 	if first.Provider != Key || first.ProviderID != "W123" || first.DOI != "10.1000/abc" ||
 		first.Title != "Multispectral weed segmentation" || first.Year == nil || *first.Year != 2023 ||
 		first.Abstract != "Weed segmentation with UAVs" || first.Venue != "Remote Sensing" ||
-		len(first.Authors) != 2 || !first.OpenAccess || first.URL != "https://example.org/article" {
+		len(first.Authors) != 2 || first.OpenAccess == nil || !*first.OpenAccess || first.URL != "https://example.org/article" {
 		t.Fatalf("unexpected record: %+v", first)
 	}
-	if batch.Records[1].Abstract != "" || batch.Records[1].DOI != "" {
+	if batch.Records[1].Abstract != "" || batch.Records[1].DOI != "" ||
+		batch.Records[1].OpenAccess == nil || *batch.Records[1].OpenAccess {
 		t.Fatalf("missing fields were invented: %+v", batch.Records[1])
 	}
 }
@@ -184,6 +185,9 @@ func TestResolveByDOI(t *testing.T) {
 	if record.ProviderID != "W123" || record.DOI != "10.1000/abc" || record.Title != "Resolved" {
 		t.Fatalf("unexpected resolved record: %+v", record)
 	}
+	if record.OpenAccess != nil {
+		t.Fatalf("missing open_access object must stay unknown, got %v", *record.OpenAccess)
+	}
 	if _, err := provider.Resolve(context.Background(), discovery.Identifier{}); err == nil {
 		t.Fatal("expected an invalid identifier refusal")
 	}
@@ -191,15 +195,27 @@ func TestResolveByDOI(t *testing.T) {
 
 func TestDescriptorDisablesLiveAccessWithoutConfiguration(t *testing.T) {
 	descriptor := New(Config{}).Describe()
-	if descriptor.Available || descriptor.DisabledReason == "" || descriptor.Credential != "not_required" {
+	if descriptor.Available || descriptor.DisabledReason == "" || descriptor.Credential != "keyless_shared_budget" {
 		t.Fatalf("unexpected descriptor: %+v", descriptor)
 	}
-	withKey := New(Config{Enabled: true, APIKey: func() string { return "k" }}).Describe()
+	// A blank lookup result is keyless too: key() trims whitespace.
+	keyless := New(Config{Enabled: true, APIKey: func() string { return "  " }}).Describe()
+	if keyless.Credential != "keyless_shared_budget" {
+		t.Fatalf("blank key reported as %q", keyless.Credential)
+	}
+	withKey := New(Config{Enabled: true, APIKey: func() string { return "secret-key" }}).Describe()
 	if !withKey.Available || withKey.Credential != "present" {
 		t.Fatalf("unexpected keyed descriptor: %+v", withKey)
+	}
+	rawDescriptor, err := json.Marshal(withKey)
+	if err != nil || strings.Contains(string(rawDescriptor), "secret-key") {
+		t.Fatalf("descriptor leaked the configured key: %s %v", rawDescriptor, err)
 	}
 	raw, err := json.Marshal(withKey.Capabilities)
 	if err != nil || !strings.Contains(string(raw), `"boolean_operators":true`) {
 		t.Fatalf("capability contract changed: %s %v", raw, err)
+	}
+	if caps := withKey.Capabilities; !caps.ResolveByDOI || !caps.ResolveByID {
+		t.Fatalf("resolve capabilities = %+v, want both set", caps)
 	}
 }
