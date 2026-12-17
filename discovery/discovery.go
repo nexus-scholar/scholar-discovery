@@ -291,6 +291,7 @@ type Capabilities struct {
 	OpenAccessFilter bool `json:"open_access_filter"`
 	CursorPaging     bool `json:"cursor_paging"`
 	ResolveByDOI     bool `json:"resolve_by_doi"`
+	ResolveByID      bool `json:"resolve_by_id"`
 	References       bool `json:"references"`
 	Citations        bool `json:"citations"`
 	MaxPageSize      int  `json:"max_page_size"`

@@ -211,4 +211,7 @@ func TestDescriptorDisablesLiveAccessWithoutConfiguration(t *testing.T) {
 	if err != nil || !strings.Contains(string(raw), `"boolean_operators":true`) {
 		t.Fatalf("capability contract changed: %s %v", raw, err)
 	}
+	if caps := withKey.Capabilities; !caps.ResolveByDOI || !caps.ResolveByID {
+		t.Fatalf("resolve capabilities = %+v, want both set", caps)
+	}
 }

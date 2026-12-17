@@ -315,17 +315,63 @@ func TestRunRetriesTemporaryFailuresOnly(t *testing.T) {
 }
 
 func TestEngineResolvesKnownItemsThroughOptionalResolvers(t *testing.T) {
-	fake := NewFake(Record{DOI: "10.1/one", Title: "Known"})
+	fake := NewFake(Record{ProviderID: "known-id", DOI: "10.1/one", Title: "Known"})
 	fake.Key = "fake"
+	if caps := fake.Describe().Capabilities; !caps.ResolveByDOI || !caps.ResolveByID {
+		t.Fatalf("fake resolver capabilities = %+v, want both set", caps)
+	}
 	engine := testEngine(fake)
 	record, err := engine.Resolve(context.Background(), "fake", Identifier{DOI: "https://doi.org/10.1/ONE"})
 	if err != nil || record.DOI != "10.1/one" || record.Title != "Known" {
 		t.Fatalf("resolve = %+v %v", record, err)
 	}
+	record, err = engine.Resolve(context.Background(), "fake", Identifier{ProviderID: "known-id"})
+	if err != nil || record.ProviderID != "known-id" || record.Title != "Known" {
+		t.Fatalf("resolve by provider id = %+v %v", record, err)
+	}
 	plain := testProvider("plain", Capabilities{MaxPageSize: 10, MaxRecords: 100})
 	plain.descriptor.Key = "plain"
 	if _, err := testEngine(plain).Resolve(context.Background(), "plain", Identifier{DOI: "10.1/one"}); err == nil {
 		t.Fatal("provider without resolver support accepted a lookup")
+	}
+}
+
+func TestEngineResolveGatesBySuppliedIdentifier(t *testing.T) {
+	record := Record{ProviderID: "id-1", DOI: "10.1/one", Title: "Known"}
+	cases := []struct {
+		name    string
+		caps    Capabilities
+		id      Identifier
+		wantErr bool
+	}{
+		{name: "id-only provider serves provider id", caps: Capabilities{ResolveByID: true}, id: Identifier{ProviderID: "id-1"}},
+		{name: "id-only provider refuses DOI", caps: Capabilities{ResolveByID: true}, id: Identifier{DOI: "10.1/one"}, wantErr: true},
+		{name: "id-only provider serves both identifiers via id", caps: Capabilities{ResolveByID: true}, id: Identifier{DOI: "10.1/other", ProviderID: "id-1"}},
+		{name: "doi-only provider serves DOI", caps: Capabilities{ResolveByDOI: true}, id: Identifier{DOI: "10.1/one"}},
+		{name: "doi-only provider refuses provider id", caps: Capabilities{ResolveByDOI: true}, id: Identifier{ProviderID: "id-1"}, wantErr: true},
+		{name: "doi-only provider serves both identifiers via DOI", caps: Capabilities{ResolveByDOI: true}, id: Identifier{DOI: "10.1/one", ProviderID: "no-match"}},
+		{name: "both-capability provider serves provider id", caps: Capabilities{ResolveByDOI: true, ResolveByID: true}, id: Identifier{ProviderID: "id-1"}},
+		{name: "resolver without resolve capabilities refuses DOI", caps: Capabilities{}, id: Identifier{DOI: "10.1/one"}, wantErr: true},
+		{name: "resolver without resolve capabilities refuses provider id", caps: Capabilities{}, id: Identifier{ProviderID: "id-1"}, wantErr: true},
+		{name: "empty identifier refused", caps: Capabilities{ResolveByDOI: true, ResolveByID: true}, id: Identifier{}, wantErr: true},
+		{name: "blank DOI refused", caps: Capabilities{ResolveByDOI: true, ResolveByID: true}, id: Identifier{DOI: " https://doi.org/ "}, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := NewFake(record)
+			fake.Capabilities = tc.caps
+			_, err := testEngine(fake).Resolve(context.Background(), "fake", tc.id)
+			if tc.wantErr {
+				var failure *ProviderError
+				if !errors.As(err, &failure) || failure.Code != CodeBadRequest {
+					t.Fatalf("resolve error = %+v, want bad_request gate refusal", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolve refused a lookup the adapter can serve: %v", err)
+			}
+		})
 	}
 }
 

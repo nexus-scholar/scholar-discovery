@@ -284,6 +284,9 @@ func TestDescriptorReportsDisabledAndApproximateSearch(t *testing.T) {
 	if err != nil || !strings.Contains(string(raw), `"boolean_operators":false`) || !strings.Contains(string(raw), `"language_filter":false`) {
 		t.Fatalf("capability contract changed: %s %v", raw, err)
 	}
+	if caps := descriptor.Capabilities; !caps.ResolveByDOI || caps.ResolveByID {
+		t.Fatalf("resolve capabilities = %+v, want DOI only", caps)
+	}
 }
 
 func contains(values []string, want string) bool {

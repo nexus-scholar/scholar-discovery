@@ -453,7 +453,7 @@ func TestDescriptorDeclaresHonestCapabilities(t *testing.T) {
 	if !caps.Search || !caps.BooleanOperators || !caps.FieldedSearch || !caps.OpenAccessFilter {
 		t.Fatalf("unexpected capabilities: %+v", caps)
 	}
-	if caps.YearRange || caps.LanguageFilter || caps.ResolveByDOI {
+	if caps.YearRange || caps.LanguageFilter || caps.ResolveByDOI || !caps.ResolveByID {
 		t.Fatalf("capabilities overclaim provider filters: %+v", caps)
 	}
 	if caps.MaxPageSize != maxPageSize || caps.MaxRecords != discovery.GlobalCeiling {

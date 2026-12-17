@@ -662,7 +662,7 @@ func TestDescriptorDeclaresHonestCapabilities(t *testing.T) {
 		t.Fatalf("unexpected identity: %+v", descriptor)
 	}
 	caps := New(Config{Enabled: true}).Describe().Capabilities
-	if !caps.Search || !caps.BooleanOperators || !caps.FieldedSearch || !caps.YearRange || !caps.CursorPaging || !caps.ResolveByDOI {
+	if !caps.Search || !caps.BooleanOperators || !caps.FieldedSearch || !caps.YearRange || !caps.CursorPaging || !caps.ResolveByDOI || !caps.ResolveByID {
 		t.Fatalf("unexpected capabilities: %+v", caps)
 	}
 	if caps.LanguageFilter || caps.OpenAccessFilter {

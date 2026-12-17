@@ -33,7 +33,7 @@ func NewFake(records ...Record) *Fake {
 		Available: true,
 		Capabilities: Capabilities{
 			Search: true, BooleanOperators: true, YearRange: true, CursorPaging: true,
-			ResolveByDOI: true, References: true, Citations: true,
+			ResolveByDOI: true, ResolveByID: true, References: true, Citations: true,
 			MaxPageSize: MaxPageSize, MaxRecords: GlobalCeiling,
 		},
 		Records: records,

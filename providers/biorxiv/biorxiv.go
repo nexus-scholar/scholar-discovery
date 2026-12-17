@@ -86,7 +86,7 @@ func (p *Provider) Describe() discovery.Descriptor {
 		Credential: "not_required",
 		Capabilities: discovery.Capabilities{
 			Search: true, BooleanOperators: false, FieldedSearch: false, YearRange: true,
-			LanguageFilter: false, OpenAccessFilter: true, CursorPaging: true, ResolveByDOI: true,
+			LanguageFilter: false, OpenAccessFilter: true, CursorPaging: true, ResolveByDOI: true, ResolveByID: true,
 			MaxPageSize: maxRecords, MaxRecords: maxRecords,
 		},
 	}

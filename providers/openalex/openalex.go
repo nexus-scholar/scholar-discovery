@@ -47,7 +47,7 @@ func (p *Provider) Describe() discovery.Descriptor {
 		Credential: "keyless_shared_budget",
 		Capabilities: discovery.Capabilities{
 			Search: true, BooleanOperators: true, FieldedSearch: true, YearRange: true,
-			LanguageFilter: true, OpenAccessFilter: true, CursorPaging: true, ResolveByDOI: true,
+			LanguageFilter: true, OpenAccessFilter: true, CursorPaging: true, ResolveByDOI: true, ResolveByID: true,
 			References: true, Citations: true,
 			MaxPageSize: 100, MaxRecords: discovery.GlobalCeiling,
 		},

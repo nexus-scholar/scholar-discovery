@@ -348,7 +348,7 @@ func TestDescriptorDeclaresHonestCapabilities(t *testing.T) {
 		t.Fatalf("unexpected keyed descriptor: %+v", withKey)
 	}
 	caps := withKey.Capabilities
-	if !caps.Search || !caps.BooleanOperators || !caps.CursorPaging || !caps.ResolveByDOI ||
+	if !caps.Search || !caps.BooleanOperators || !caps.CursorPaging || !caps.ResolveByDOI || caps.ResolveByID ||
 		!caps.OpenAccessFilter || !caps.YearRange || caps.FieldedSearch || caps.LanguageFilter {
 		t.Fatalf("unexpected capabilities: %+v", caps)
 	}
