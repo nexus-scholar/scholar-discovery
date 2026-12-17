@@ -13,6 +13,17 @@ import (
 	"github.com/nexus-scholar/scholar-discovery/discovery"
 )
 
+// assertWorksSelect checks the bounded select projection on a works list
+// request. The literal is spelled out here, rather than referencing the
+// worksSelect constant, so a typo in the constant cannot pass silently.
+func assertWorksSelect(t *testing.T, values url.Values) {
+	t.Helper()
+	const want = "id,doi,title,display_name,publication_year,authorships,abstract_inverted_index,primary_location,best_oa_location,type,open_access,referenced_works"
+	if got := values.Get("select"); got != want {
+		t.Fatalf("select = %q, want %q", got, want)
+	}
+}
+
 func queryFixture() discovery.Query {
 	from, to := 2018, 2024
 	return discovery.Query{
@@ -89,6 +100,7 @@ func TestFetchSendsTranslatedFiltersAndNormalizesRecords(t *testing.T) {
 	if seen.Get("per-page") != "50" || seen.Get("cursor") != "*" {
 		t.Fatalf("unexpected paging params: %v", seen)
 	}
+	assertWorksSelect(t, seen)
 	if seen.Get("api_key") != "" || seen.Get("mailto") != "" {
 		t.Fatalf("provider sent an unconfigured credential or contact: %v", seen)
 	}
@@ -127,6 +139,7 @@ func TestFetchUsesConfiguredCursorAndKey(t *testing.T) {
 	if seen.Get("cursor") != "next" || seen.Get("api_key") != "secret-key" {
 		t.Fatalf("cursor or key not sent: %v", seen)
 	}
+	assertWorksSelect(t, seen)
 	if seen.Get("mailto") != "" {
 		t.Fatal("OpenAlex must not receive a contact email")
 	}

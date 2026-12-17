@@ -19,6 +19,15 @@ import (
 
 const Key = "openalex"
 
+// worksSelect is the bounded projection sent on every OpenAlex works list
+// request (Fetch and both citation pages). It lists every top-level field
+// declared on openAlexWork: record() consumes all of them except
+// ReferencedWorks, which citation chasing reads from the resolved seed. The
+// envelope's meta count/next_cursor are unaffected by select. The single-work
+// resolveWork fetch stays unprojected: it returns one record and uses its own
+// request building.
+const worksSelect = "id,doi,title,display_name,publication_year,authorships,abstract_inverted_index,primary_location,best_oa_location,type,open_access,referenced_works"
+
 type Config struct {
 	Enabled    bool
 	APIKey     func() string
@@ -110,6 +119,7 @@ func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQue
 	}
 	values.Set("per-page", strconv.Itoa(pageSize))
 	values.Set("cursor", openAlexCursor(cursor.Token))
+	values.Set("select", worksSelect)
 	if key := p.key(); key != "" {
 		values.Set("api_key", key)
 	}

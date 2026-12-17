@@ -64,6 +64,7 @@ func TestCitationBackwardHydratesReferencedWorksWithFilterAndDates(t *testing.T)
 	if hydration.Get("per-page") != "2" || hydration.Get("cursor") != "*" {
 		t.Fatalf("unexpected paging params: %v", hydration)
 	}
+	assertWorksSelect(t, hydration)
 	if hydration.Get("api_key") != "" {
 		t.Fatalf("unconfigured key was sent: %v", hydration)
 	}
@@ -144,6 +145,7 @@ func TestCitationBackwardContinuesCursorThenAdvancesTheChunk(t *testing.T) {
 
 func TestCitationForwardPagesCitingWorks(t *testing.T) {
 	cursors := []string{}
+	selects := []url.Values{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/works/W1" {
 			_, _ = w.Write([]byte(`{"id":"https://openalex.org/W1","title":"Seed"}`))
@@ -151,6 +153,7 @@ func TestCitationForwardPagesCitingWorks(t *testing.T) {
 		}
 		values := r.URL.Query()
 		cursors = append(cursors, values.Get("cursor"))
+		selects = append(selects, values)
 		filter := values.Get("filter")
 		if !strings.Contains(filter, "cites:W1") || !strings.Contains(filter, "from_publication_date:2020-01-01") {
 			t.Errorf("forward filter = %q", filter)
@@ -191,6 +194,12 @@ func TestCitationForwardPagesCitingWorks(t *testing.T) {
 	}
 	if len(cursors) != 2 || cursors[0] != "*" || cursors[1] != "cite-next" {
 		t.Fatalf("cursors = %v", cursors)
+	}
+	if len(selects) != 2 {
+		t.Fatalf("list requests = %d, want 2", len(selects))
+	}
+	for _, values := range selects {
+		assertWorksSelect(t, values)
 	}
 }
 

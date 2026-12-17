@@ -74,6 +74,7 @@ func (p *Provider) referencePage(ctx context.Context, request discovery.Citation
 	values.Set("filter", strings.Join(filters, ","))
 	values.Set("per-page", strconv.Itoa(end-start))
 	values.Set("cursor", openAlexCursor(cursor.Token))
+	values.Set("select", worksSelect)
 	if key := p.key(); key != "" {
 		values.Set("api_key", key)
 	}
@@ -128,6 +129,7 @@ func (p *Provider) citingPage(ctx context.Context, request discovery.CitationReq
 	values.Set("filter", strings.Join(filters, ","))
 	values.Set("per-page", strconv.Itoa(pageSize))
 	values.Set("cursor", openAlexCursor(cursor.Token))
+	values.Set("select", worksSelect)
 	if key := p.key(); key != "" {
 		values.Set("api_key", key)
 	}
