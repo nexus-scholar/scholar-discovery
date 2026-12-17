@@ -44,7 +44,7 @@ func (p *Provider) Describe() discovery.Descriptor {
 		Key: Key, Label: "OpenAlex", Version: "openalex-v1",
 		Available:  p.config.Enabled,
 		Purposes:   []string{discovery.PurposeHarvest, discovery.PurposeExploratory, discovery.PurposeRecall},
-		Credential: "not_required",
+		Credential: "keyless_shared_budget",
 		Capabilities: discovery.Capabilities{
 			Search: true, BooleanOperators: true, FieldedSearch: true, YearRange: true,
 			LanguageFilter: true, OpenAccessFilter: true, CursorPaging: true, ResolveByDOI: true,

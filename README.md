@@ -63,7 +63,12 @@ Configure the engine's concurrency, retry attempts, retry delay and record ceili
 
 Register custom implementations of `discovery.Provider` with `discovery.NewRegistry` or `Registry.Register`. Optional provider capabilities include identifier resolution and citation retrieval. `discovery.NewFake` provides an offline provider for tests.
 
-### Crossref cursor paging
+## Provider credentials and budgets
+
+- **OpenAlex:** without an API key, requests share a $0.10/day budget across the caller's IP address — too small for production use. A free key gets its own $1/day budget and can be created programmatically via `POST https://api.openalex.org/api-keys`. Set a key lookup through `providers.Config.OpenAlexAPIKey`; the OpenAlex descriptor reports `Credential: "present"` with a key and `"keyless_shared_budget"` without one.
+- **Semantic Scholar:** a key is strongly recommended — the shared keyless pool throttles requests with HTTP 429 responses. Set a key lookup through `providers.Config.SemanticScholarAPIKey`.
+
+## Crossref cursor paging
 
 Since August 2026 Crossref requires every cursor follow-up request to resend all original parameters, returns a different `next-cursor` per page, and rejects cursors combined with `issued`/`published` sorting. The Crossref adapter rebuilds its full parameter set (`query`, `filter`, `rows`, `select`, and configured `mailto`) on every fetch, follows each page's `next-cursor`, and never sends a sort, so no caller change is needed.
 

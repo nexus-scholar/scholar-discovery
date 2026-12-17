@@ -191,12 +191,21 @@ func TestResolveByDOI(t *testing.T) {
 
 func TestDescriptorDisablesLiveAccessWithoutConfiguration(t *testing.T) {
 	descriptor := New(Config{}).Describe()
-	if descriptor.Available || descriptor.DisabledReason == "" || descriptor.Credential != "not_required" {
+	if descriptor.Available || descriptor.DisabledReason == "" || descriptor.Credential != "keyless_shared_budget" {
 		t.Fatalf("unexpected descriptor: %+v", descriptor)
 	}
-	withKey := New(Config{Enabled: true, APIKey: func() string { return "k" }}).Describe()
+	// A blank lookup result is keyless too: key() trims whitespace.
+	keyless := New(Config{Enabled: true, APIKey: func() string { return "  " }}).Describe()
+	if keyless.Credential != "keyless_shared_budget" {
+		t.Fatalf("blank key reported as %q", keyless.Credential)
+	}
+	withKey := New(Config{Enabled: true, APIKey: func() string { return "secret-key" }}).Describe()
 	if !withKey.Available || withKey.Credential != "present" {
 		t.Fatalf("unexpected keyed descriptor: %+v", withKey)
+	}
+	rawDescriptor, err := json.Marshal(withKey)
+	if err != nil || strings.Contains(string(rawDescriptor), "secret-key") {
+		t.Fatalf("descriptor leaked the configured key: %s %v", rawDescriptor, err)
 	}
 	raw, err := json.Marshal(withKey.Capabilities)
 	if err != nil || !strings.Contains(string(raw), `"boolean_operators":true`) {
