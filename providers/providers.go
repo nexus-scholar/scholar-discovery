@@ -52,6 +52,14 @@ type Config struct {
 	SemanticScholarAPIKey func() string
 	ContactEmail          func() string
 	HTTPClient            *http.Client
+	// Timeout, when positive, is applied to each provider's HTTP client
+	// copy. The caller's client is never mutated; when zero, a caller
+	// supplied client's timeout is kept and a nil client gets the default.
+	Timeout time.Duration
+	// BaseURLs overrides a provider's base URL by provider key (for
+	// example "crossref"). Empty values use the adapter default and
+	// unknown keys are ignored, matching Intervals.
+	BaseURLs map[string]string
 	// Intervals overrides the minimum interval between requests by provider key.
 	// A zero interval disables the local throttle for that provider.
 	Intervals map[string]time.Duration
@@ -66,39 +74,48 @@ func New(config Config) *discovery.Registry {
 	}
 	return discovery.NewRegistry(
 		openalex.New(openalex.Config{
-			Enabled: config.Live, APIKey: config.OpenAlexAPIKey,
-			HTTPClient: budgeted(config.HTTPClient, interval("openalex", openAlexInterval)),
+			Enabled: config.Live, APIKey: config.OpenAlexAPIKey, BaseURL: config.BaseURLs["openalex"],
+			HTTPClient: budgeted(config.HTTPClient, interval("openalex", openAlexInterval), config.Timeout),
 		}),
 		crossref.New(crossref.Config{
-			Enabled: config.Live, Mailto: config.ContactEmail,
-			HTTPClient: budgeted(config.HTTPClient, interval("crossref", crossrefInterval)),
+			Enabled: config.Live, Mailto: config.ContactEmail, BaseURL: config.BaseURLs["crossref"],
+			HTTPClient: budgeted(config.HTTPClient, interval("crossref", crossrefInterval), config.Timeout),
 		}),
 		semanticscholar.New(semanticscholar.Config{
-			Enabled: config.Live, APIKey: config.SemanticScholarAPIKey,
-			HTTPClient: budgeted(config.HTTPClient, interval("semanticscholar", semanticScholarInterval)),
+			Enabled: config.Live, APIKey: config.SemanticScholarAPIKey, BaseURL: config.BaseURLs["semanticscholar"],
+			HTTPClient: budgeted(config.HTTPClient, interval("semanticscholar", semanticScholarInterval), config.Timeout),
 		}),
 		arxiv.New(arxiv.Config{
-			Enabled: config.Live, HTTPClient: budgeted(config.HTTPClient, interval("arxiv", arxivInterval)),
+			Enabled: config.Live, BaseURL: config.BaseURLs["arxiv"],
+			HTTPClient: budgeted(config.HTTPClient, interval("arxiv", arxivInterval), config.Timeout),
 		}),
 		pubmed.New(pubmed.Config{
-			Enabled: config.Live, APIKey: config.PubMedAPIKey, Tool: config.PubMedTool, ContactEmail: config.ContactEmail,
-			HTTPClient: budgeted(config.HTTPClient, interval("pubmed", pubmedInterval)),
+			Enabled: config.Live, APIKey: config.PubMedAPIKey, Tool: config.PubMedTool, ContactEmail: config.ContactEmail, BaseURL: config.BaseURLs["pubmed"],
+			HTTPClient: budgeted(config.HTTPClient, interval("pubmed", pubmedInterval), config.Timeout),
 		}),
 		// bioRxiv is registered last and opts out of the implicit plan; it
 		// runs only when a protocol or caller names it.
 		biorxiv.New(biorxiv.Config{
-			Enabled: config.Live, HTTPClient: budgeted(config.HTTPClient, interval("biorxiv", biorxivInterval)),
+			Enabled: config.Live, BaseURL: config.BaseURLs["biorxiv"],
+			HTTPClient: budgeted(config.HTTPClient, interval("biorxiv", biorxivInterval), config.Timeout),
 		}),
 	)
 }
 
+const defaultHTTPTimeout = 20 * time.Second
+
 // budgeted copies the caller's client and gives the copy its own rate-limited
 // transport, leaving the original client untouched for every other provider.
-func budgeted(base *http.Client, interval time.Duration) *http.Client {
+// A positive timeout replaces the copy's timeout; zero keeps the caller's
+// timeout (or the default when no client was supplied).
+func budgeted(base *http.Client, interval, timeout time.Duration) *http.Client {
 	if base == nil {
-		base = &http.Client{Timeout: 20 * time.Second}
+		base = &http.Client{Timeout: defaultHTTPTimeout}
 	}
 	client := *base
+	if timeout > 0 {
+		client.Timeout = timeout
+	}
 	transport := client.Transport
 	if transport == nil {
 		transport = http.DefaultTransport

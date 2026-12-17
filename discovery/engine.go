@@ -73,8 +73,40 @@ type Engine struct {
 	Concurrency   int
 }
 
-func NewEngine(registry *Registry) *Engine {
-	return &Engine{Registry: registry}
+// Option configures an Engine at construction. Options are applied in
+// order. Numeric options set the corresponding Engine field; the engine's
+// existing fallbacks still apply, so a zero or negative value means "use
+// the default" and a nil delay selects the default retry backoff.
+type Option func(*Engine)
+
+// WithConcurrency bounds how many provider legs run at once.
+func WithConcurrency(concurrency int) Option {
+	return func(e *Engine) { e.Concurrency = concurrency }
+}
+
+// WithAttempts sets how many times a failed page fetch is attempted.
+func WithAttempts(attempts int) Option {
+	return func(e *Engine) { e.Attempts = attempts }
+}
+
+// WithGlobalCeiling caps the records collected per provider leg.
+func WithGlobalCeiling(ceiling int) Option {
+	return func(e *Engine) { e.GlobalCeiling = ceiling }
+}
+
+// WithRetryDelay sets the backoff between fetch attempts.
+func WithRetryDelay(delay func(attempt int) time.Duration) Option {
+	return func(e *Engine) { e.RetryDelay = delay }
+}
+
+func NewEngine(registry *Registry, options ...Option) *Engine {
+	engine := &Engine{Registry: registry}
+	for _, option := range options {
+		if option != nil {
+			option(engine)
+		}
+	}
+	return engine
 }
 
 func (e *Engine) Providers() []Descriptor {

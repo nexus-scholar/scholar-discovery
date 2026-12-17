@@ -1,9 +1,13 @@
 package providers
 
 import (
+	"context"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/nexus-scholar/scholar-discovery/discovery"
 )
 
 func TestNewRegistersEveryProviderInPlanOrder(t *testing.T) {
@@ -57,8 +61,8 @@ func TestPubMedAPIKeyIsWiredThroughProvidersConfig(t *testing.T) {
 
 func TestBudgetedClientsAreIsolatedFromEachOtherAndTheCaller(t *testing.T) {
 	base := &http.Client{}
-	first := budgeted(base, time.Second)
-	second := budgeted(base, time.Second)
+	first := budgeted(base, time.Second, 0)
+	second := budgeted(base, time.Second, 0)
 	if base.Transport != nil {
 		t.Fatal("the caller's client was mutated")
 	}
@@ -69,11 +73,56 @@ func TestBudgetedClientsAreIsolatedFromEachOtherAndTheCaller(t *testing.T) {
 
 func TestBudgetedKeepsCallerSettings(t *testing.T) {
 	base := &http.Client{Timeout: 5 * time.Second}
-	client := budgeted(base, time.Second)
+	client := budgeted(base, time.Second, 0)
 	if client.Timeout != 5*time.Second {
 		t.Fatalf("timeout = %v", client.Timeout)
 	}
 	if base.Transport != nil {
 		t.Fatal("the caller's client was mutated")
+	}
+}
+
+func TestBudgetedAppliesConfiguredTimeoutToTheCopyOnly(t *testing.T) {
+	if client := budgeted(nil, time.Second, 3*time.Second); client.Timeout != 3*time.Second {
+		t.Fatalf("timeout = %v, want configured 3s over the default", client.Timeout)
+	}
+	if client := budgeted(nil, time.Second, 0); client.Timeout != defaultHTTPTimeout {
+		t.Fatalf("timeout = %v, want default %v", client.Timeout, defaultHTTPTimeout)
+	}
+	base := &http.Client{Timeout: 5 * time.Second}
+	client := budgeted(base, time.Second, 2*time.Second)
+	if client.Timeout != 2*time.Second {
+		t.Fatalf("timeout = %v, want configured 2s", client.Timeout)
+	}
+	if base.Timeout != 5*time.Second {
+		t.Fatalf("caller's timeout was mutated to %v", base.Timeout)
+	}
+}
+
+func TestBaseURLsRouteProvidersToOverrides(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok","message":{"total-results":1,"items":[{"DOI":"10.1000/test","title":["Override Works"]}]}}`))
+	}))
+	defer server.Close()
+
+	registry := New(Config{
+		Live:      true,
+		BaseURLs:  map[string]string{"crossref": server.URL},
+		Intervals: map[string]time.Duration{"crossref": 0},
+	})
+	engine := discovery.NewEngine(registry)
+	plan, err := engine.Plan(discovery.Request{
+		Purpose:   discovery.PurposeExploratory,
+		Providers: []string{"crossref"},
+		Query:     discovery.Query{Concepts: []discovery.Concept{{Terms: []string{"override"}}}},
+		Limit:     5,
+	})
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	result := engine.Run(context.Background(), plan)
+	if len(result.Records) != 1 || result.Records[0].DOI != "10.1000/test" {
+		t.Fatalf("records = %+v (status %s, legs %+v)", result.Records, result.Status, result.Legs)
 	}
 }
