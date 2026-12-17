@@ -23,8 +23,10 @@ import (
 
 const Key = "pubmed"
 
-// toolName identifies this client to NCBI, which asks E-utilities callers to
-// send a tool name and, when available, a contact email.
+// toolName is the default tool sent to NCBI. NCBI expects E-utilities
+// callers to register the tool name and contact email they send, so
+// applications should configure their own registered values instead of
+// relying on this default.
 const toolName = "NexusScholar"
 
 const (
@@ -38,8 +40,17 @@ const (
 
 const paramTerm = "term"
 
+// Config holds PubMed adapter settings. APIKey takes a lookup rather than
+// a value so a key saved in installation settings applies without
+// restarting the process; when present it is sent as api_key (NCBI allows
+// 10 requests per second with a key, 3 without) and is never logged or
+// placed in errors or plans. Tool is sent as the E-utilities tool
+// parameter and defaults to toolName when empty; NCBI expects tool and
+// ContactEmail to be registered values.
 type Config struct {
 	Enabled      bool
+	APIKey       func() string
+	Tool         string
 	BaseURL      string
 	ContactEmail func() string
 	HTTPClient   *http.Client
@@ -52,6 +63,10 @@ func New(config Config) *Provider {
 		config.BaseURL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 	}
 	config.BaseURL = strings.TrimRight(config.BaseURL, "/")
+	config.Tool = strings.TrimSpace(config.Tool)
+	if config.Tool == "" {
+		config.Tool = toolName
+	}
 	if config.HTTPClient == nil {
 		config.HTTPClient = &http.Client{Timeout: 20 * time.Second}
 	}
@@ -72,6 +87,9 @@ func (p *Provider) Describe() discovery.Descriptor {
 	}
 	if !descriptor.Available {
 		descriptor.DisabledReason = "live provider access is disabled; set NEXUS_DISCOVERY=live"
+	}
+	if p.key() != "" {
+		descriptor.Credential = "present"
 	}
 	return descriptor
 }
@@ -296,11 +314,21 @@ func (p *Provider) details(ctx context.Context, ids []string) ([]discovery.Recor
 
 func (p *Provider) common() url.Values {
 	values := url.Values{}
-	values.Set("tool", toolName)
+	values.Set("tool", p.config.Tool)
 	if email := p.email(); email != "" {
 		values.Set("email", email)
 	}
+	if key := p.key(); key != "" {
+		values.Set("api_key", key)
+	}
 	return values
+}
+
+func (p *Provider) key() string {
+	if p.config.APIKey == nil {
+		return ""
+	}
+	return strings.TrimSpace(p.config.APIKey())
 }
 
 func (p *Provider) email() string {

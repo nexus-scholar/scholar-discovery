@@ -288,6 +288,70 @@ func TestFetchSendsBothCallsAndNormalizesRecords(t *testing.T) {
 	}
 }
 
+func TestFetchSendsAPIKeyAndToolWhenConfigured(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		apiKey         func() string
+		tool           string
+		wantKey        string
+		wantTool       string
+		wantCredential string
+	}{
+		{"api key and tool override", func() string { return "test-key" }, "MyRegisteredTool", "test-key", "MyRegisteredTool", "present"},
+		{"no api key uses default tool", nil, "", "", "NexusScholar", "not_required"},
+		{"blank api key and tool are treated as unset", func() string { return "  " }, "  ", "", "NexusScholar", "not_required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var searchSeen, fetchSeen url.Values
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/esearch.fcgi":
+					searchSeen = r.URL.Query()
+					_, _ = w.Write([]byte(searchFixture))
+				case "/efetch.fcgi":
+					fetchSeen = r.URL.Query()
+					_, _ = w.Write([]byte(detailsFixture))
+				}
+			}))
+			defer server.Close()
+
+			provider := New(Config{
+				Enabled: true, BaseURL: server.URL, APIKey: tc.apiKey, Tool: tc.tool,
+				ContactEmail: func() string { return "lab@example.org" },
+			})
+			if credential := provider.Describe().Credential; credential != tc.wantCredential {
+				t.Fatalf("descriptor credential = %q, want %q", credential, tc.wantCredential)
+			}
+			translated, err := provider.Translate(discovery.Query{Concepts: []discovery.Concept{{Terms: []string{"weed"}}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantKey != "" {
+				for _, param := range translated.Params {
+					if param.Value == tc.wantKey {
+						t.Fatalf("api key leaked into translated params: %+v", translated.Params)
+					}
+				}
+			}
+			if _, err := provider.Fetch(context.Background(), translated, discovery.Cursor{}, 10); err != nil {
+				t.Fatal(err)
+			}
+			for name, seen := range map[string]url.Values{"esearch": searchSeen, "efetch": fetchSeen} {
+				if seen.Get("tool") != tc.wantTool || seen.Get("email") != "lab@example.org" {
+					t.Fatalf("%s params = %v, want tool %q", name, seen, tc.wantTool)
+				}
+				if tc.wantKey == "" {
+					if seen.Has("api_key") {
+						t.Fatalf("%s sent api_key %q without a configured key", name, seen.Get("api_key"))
+					}
+				} else if seen.Get("api_key") != tc.wantKey {
+					t.Fatalf("%s api_key = %q, want %q", name, seen.Get("api_key"), tc.wantKey)
+				}
+			}
+		})
+	}
+}
+
 func TestFetchPagesByRetstartOffset(t *testing.T) {
 	starts := []string{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
