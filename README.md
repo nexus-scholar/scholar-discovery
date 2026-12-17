@@ -12,6 +12,8 @@ Built-in adapters: OpenAlex, Crossref, Semantic Scholar, arXiv, PubMed and bioRx
 
 These documents describe plans, not a claim that all features are already implemented.
 
+Contributors and maintainers: see [CONTRIBUTING.md](CONTRIBUTING.md) for the lightweight development and release workflow. Agent instructions live in [AGENTS.md](AGENTS.md).
+
 ## Install
 
 ```sh
