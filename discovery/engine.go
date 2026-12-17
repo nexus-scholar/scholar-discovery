@@ -263,15 +263,54 @@ func (e *Engine) Run(ctx context.Context, plan Plan) Result {
 	return e.RunWithProgress(ctx, plan, nil)
 }
 
-// Progress reports records accepted from a provider page. Callbacks are
-// serialized and run synchronously; they should return promptly.
+// ProgressPage identifies a Progress event carrying the records accepted
+// from one provider page. It is the only event the engine emits today;
+// run and leg lifecycle outcomes are reported in the final Result, not as
+// Progress events.
+const ProgressPage = "page"
+
+// Progress reports records accepted from a provider page. Event identifies
+// the kind of report (see ProgressPage), Provider identifies the leg, and
+// Fetched is the cumulative number of records accepted from that provider
+// so far in the run. Records holds only the page just accepted, in page
+// order; it has not been duplicate-annotated yet, so Duplicate is false at
+// callback time. annotateDuplicates runs only when the run completes, so
+// the final Result.Records is authoritative for duplicate flags. Callbacks
+// are serialized and run synchronously; they should return promptly. See
+// RunWithProgress for ordering and cancellation semantics. The Event field
+// is tagged json:"event" while the older fields keep their untagged
+// (capitalized) keys, so existing serialized Progress values are unchanged
+// apart from the added key; a Progress deserialized from an older payload
+// has an empty Event.
 type Progress struct {
+	Event    string `json:"event"`
 	Provider string
 	Records  []Record
 	Fetched  int
 }
 
 // RunWithProgress executes a plan and reports accepted records as pages arrive.
+//
+// Each page that yields at least one accepted record is reported once, as
+// Progress{Event: ProgressPage, Provider: <leg>, Records: <that page>,
+// Fetched: <cumulative accepted for that provider>}. No other events are
+// emitted: there are no started, finished or cancelled events, so the
+// returned Result is the source for lifecycle status.
+//
+// Callbacks are serialized with a mutex and invoked synchronously on the
+// reporting leg, so a callback blocks its leg (backpressure for that
+// provider, and for other legs waiting to report) until it returns: keep
+// callbacks prompt. Events for one provider preserve page order; across
+// providers, interleaving follows completion order under the engine's
+// concurrency bound and is not otherwise ordered. Streamed records have
+// Duplicate=false at callback time because annotateDuplicates runs only at
+// completion; trust the final Result.Records for duplicates.
+//
+// Cancelling ctx stops a leg at its next page boundary or fetch error (an
+// in-flight callback is not interrupted, and a page already fetched may
+// still be reported); no further pages are fetched for that leg and the
+// returned Result and its legs carry the cancelled status. A nil callback
+// behaves exactly like Run.
 func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(Progress)) Result {
 	result := Result{Plan: plan, Legs: make([]LegResult, len(plan.Legs)), Records: []Record{}, StartedAt: timestamp()}
 	var progressMu sync.Mutex
@@ -386,7 +425,7 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			fetched++
 		}
 		if len(result.records) > start {
-			report(Progress{Provider: leg.Provider, Records: append([]Record(nil), result.records[start:]...), Fetched: fetched})
+			report(Progress{Event: ProgressPage, Provider: leg.Provider, Records: append([]Record(nil), result.records[start:]...), Fetched: fetched})
 		}
 		if !batch.HasMore {
 			result.Status = LegComplete

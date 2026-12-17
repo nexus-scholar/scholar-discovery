@@ -2,6 +2,8 @@ package discovery
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -27,5 +29,38 @@ func TestRunWithProgressReportsAcceptedPages(t *testing.T) {
 	}
 	if events[0].Provider != "fake" || events[0].Fetched != 1 || events[1].Fetched != 2 || events[1].Records[0].ProviderID != "2" {
 		t.Fatalf("unexpected events: %#v", events)
+	}
+	for _, event := range events {
+		if event.Event != ProgressPage || event.Event == "" {
+			t.Fatalf("event = %q, want %q", event.Event, ProgressPage)
+		}
+		if event.Provider == "" {
+			t.Fatalf("event without provider: %#v", event)
+		}
+		for _, record := range event.Records {
+			if record.Duplicate {
+				t.Fatalf("streamed record duplicate-annotated before completion: %#v", event)
+			}
+		}
+	}
+}
+
+func TestProgressEventJSON(t *testing.T) {
+	raw, err := json.Marshal(Progress{Event: ProgressPage, Provider: "fake", Fetched: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"event":"page"`) || strings.Contains(string(raw), `"Event":`) {
+		t.Fatalf("marshaled progress = %s, want lowercase event key only", raw)
+	}
+	if !strings.Contains(string(raw), `"Provider":"fake"`) || !strings.Contains(string(raw), `"Fetched":1`) {
+		t.Fatalf("marshaled progress = %s, want existing capitalized keys unchanged", raw)
+	}
+	var legacy Progress
+	if err := json.Unmarshal([]byte(`{"Provider":"fake","Fetched":1}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Event != "" || legacy.Provider != "fake" || legacy.Fetched != 1 {
+		t.Fatalf("legacy progress = %#v, want empty Event", legacy)
 	}
 }
