@@ -7,10 +7,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -337,6 +340,77 @@ type ProviderError struct {
 	Status    int    `json:"status,omitempty"`
 	Message   string `json:"message"`
 	Retryable bool   `json:"retryable,omitempty"`
+	// RetryAfter is the wait the provider asked for before a retry (for
+	// example from a Retry-After header), or zero when the provider gave no
+	// usable hint. It is a duration in Go, not a raw header value: no header
+	// text, URL or response body is carried on the error. The engine treats
+	// it as a floor under its own backoff, capped per wait (see fetch).
+	// Negative values mean "no hint".
+	//
+	// Marshaling: a bare time.Duration would encode as an opaque integer of
+	// nanoseconds, so MarshalJSON below instead emits the explicit integer
+	// field retry_after_ms (milliseconds, omitted when zero or negative).
+	// Sub-millisecond remainders are truncated, which loses nothing for
+	// header hints (their granularity is whole seconds).
+	RetryAfter time.Duration `json:"-"`
+}
+
+// MarshalJSON serializes ProviderError with RetryAfter as retry_after_ms.
+func (e ProviderError) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		Provider     string `json:"provider"`
+		Code         string `json:"code"`
+		Status       int    `json:"status,omitempty"`
+		Message      string `json:"message"`
+		Retryable    bool   `json:"retryable,omitempty"`
+		RetryAfterMS int64  `json:"retry_after_ms,omitempty"`
+	}
+	var retryAfterMS int64
+	if e.RetryAfter > 0 {
+		retryAfterMS = e.RetryAfter.Milliseconds()
+	}
+	return json.Marshal(wire{
+		Provider:     e.Provider,
+		Code:         e.Code,
+		Status:       e.Status,
+		Message:      e.Message,
+		Retryable:    e.Retryable,
+		RetryAfterMS: retryAfterMS,
+	})
+}
+
+// UnmarshalJSON reads ProviderError, restoring RetryAfter from
+// retry_after_ms. Absent, zero or negative values mean "no hint"; values
+// too large for a Duration saturate instead of overflowing.
+func (e *ProviderError) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		Provider     string `json:"provider"`
+		Code         string `json:"code"`
+		Status       int    `json:"status,omitempty"`
+		Message      string `json:"message"`
+		Retryable    bool   `json:"retryable,omitempty"`
+		RetryAfterMS int64  `json:"retry_after_ms,omitempty"`
+	}
+	var decoded wire
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*e = ProviderError{
+		Provider:  decoded.Provider,
+		Code:      decoded.Code,
+		Status:    decoded.Status,
+		Message:   decoded.Message,
+		Retryable: decoded.Retryable,
+	}
+	if decoded.RetryAfterMS > 0 {
+		const maxMS = int64(math.MaxInt64) / int64(time.Millisecond)
+		if decoded.RetryAfterMS > maxMS {
+			e.RetryAfter = time.Duration(math.MaxInt64)
+		} else {
+			e.RetryAfter = time.Duration(decoded.RetryAfterMS) * time.Millisecond
+		}
+	}
+	return nil
 }
 
 func (e *ProviderError) Error() string {
