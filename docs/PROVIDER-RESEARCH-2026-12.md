@@ -2,7 +2,7 @@
 
 **Status:** Research notes, not a specification. Compiled 2026-12-17 from live API probes and the providers' current documentation. The goal is to decide what capabilities to surface and how to upgrade the built-in adapters. Nothing here is implemented until an issue is picked up.
 
-All six adapters were re-tested live against their production APIs on 2026-12-17 using `providers.New(providers.Config{Live: true})` (Plan → Run → Resolve → CitationPage). Every adapter still works end-to-end.
+All six adapters were re-tested live against their production APIs on 2026-12-17 using `providers.New(providers.Config{Live: true})`. Search (Plan → Run) worked for all six. Identifier resolution worked through `Engine.Resolve` for five providers; arXiv resolves only via a direct adapter call (blocked by the `ResolveByDOI` capability gate). Citation reads were verified only for OpenAlex (backward); the Semantic Scholar citation call returned HTTP 429 unauthenticated. These live results and provider policies are a 2026-12-17 snapshot and should be re-checked before driving decisions.
 
 ## Live test results (2026-12-17)
 
@@ -11,7 +11,7 @@ All six adapters were re-tested live against their production APIs on 2026-12-17
 | OpenAlex | ✅ `capped 5/5` | ✅ DOI→W-ID | ✅ backward | New per-IP budget notice returned |
 | Crossref | ✅ `capped 5/5` | ✅ DOI | — (not a capability) | `select` + cursor both work |
 | Semantic Scholar | ✅ `capped 5/5` | ✅ DOI | ⚠️ HTTP 429 unauthenticated | Shared keyless pool throttled us |
-| arXiv | ✅ `capped 5/5` | ✅ direct ID | — | Atom feed intact |
+| arXiv | ✅ `capped 5/5` | ⚠️ direct ID only (blocked via `Engine.Resolve`) | — | Atom feed intact |
 | PubMed | ✅ `capped 5/5` | ✅ DOI→PMID | — | esearch/efetch intact |
 | bioRxiv | ✅ `capped 5/5` | ✅ DOI | — | `total=nil` as designed |
 
