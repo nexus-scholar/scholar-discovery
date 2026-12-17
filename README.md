@@ -1,0 +1,62 @@
+# Scholar Discovery
+
+A Go library for planning and executing searches across scholarly metadata providers. Extracted from Nexus Scholar; this is an early-stage API and may change.
+
+Built-in adapters: OpenAlex, Crossref, Semantic Scholar, arXiv, PubMed and bioRxiv. Provider coverage and supported filters vary. bioRxiv is opt-in when selecting providers.
+
+## Install
+
+```sh
+go get github.com/nexus-scholar/scholar-discovery
+```
+
+## Search
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+
+	"github.com/nexus-scholar/scholar-discovery/discovery"
+	"github.com/nexus-scholar/scholar-discovery/providers"
+)
+
+func main() {
+	registry := providers.New(providers.Config{Live: true})
+	engine := discovery.NewEngine(registry)
+	plan, err := engine.Plan(discovery.Request{
+		Purpose: discovery.PurposeExploratory,
+		Providers: []string{"crossref"},
+		Query: discovery.Query{Concepts: []discovery.Concept{
+			{Terms: []string{"machine learning", "agriculture"}},
+		}},
+		Limit: 20,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Inspect plan.Legs for translated queries and unsupported filters.
+	result := engine.RunWithProgress(context.Background(), plan, func(p discovery.Progress) {
+		fmt.Printf("%s: %d fetched\n", p.Provider, p.Fetched)
+	})
+	// Inspect result.Status and result.Legs for partial failures.
+	fmt.Printf("%s: %d records\n", result.Status, len(result.Records))
+}
+```
+
+`Run` blocks until completion; `RunWithProgress` additionally reports accepted records per page. Callbacks run synchronously and are serialized across providers. Use a context for cancellation or timeouts. Applications own durable jobs and persistence.
+
+Configure the engine's concurrency, retry attempts, retry delay and record ceiling using its fields. Configure HTTP clients, credentials, contact email and per-provider request intervals through `providers.Config`. Rate limiting is local to the configured clients and does not coordinate across processes. Respect each provider's terms and published limits.
+
+Register custom implementations of `discovery.Provider` with `discovery.NewRegistry` or `Registry.Register`. Optional provider capabilities include identifier resolution and citation retrieval. `discovery.NewFake` provides an offline provider for tests.
+
+## Current limitations
+
+The API retains the original purpose categories and query/validation limits. Progress reports accepted pages, not durable checkpoints or every lifecycle event; final duplicate annotations are computed when the run completes. Normalized fields and matching policies are not yet generally extensible. Search plans report unsupported filters but do not enforce a strict mode. Persistence, job queues, and cross-process rate limiting are application responsibilities.
+
+## License
+
+MIT; see [LICENSE.md](LICENSE.md).
