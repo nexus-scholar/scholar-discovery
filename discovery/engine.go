@@ -455,6 +455,13 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 	return result
 }
 
+// maxRetryWait bounds a single wait between fetch attempts. A provider
+// Retry-After hint (or a custom RetryDelay) that asks for more is capped at
+// this value so an absurd header cannot stall a run; cancellation still
+// interrupts the wait immediately. The number of attempts stays bounded by
+// Engine.Attempts regardless.
+const maxRetryWait = 30 * time.Second
+
 func (e *Engine) fetch(ctx context.Context, provider Provider, translated TranslatedQuery, cursor Cursor, pageSize int) (Batch, error) {
 	attempts := e.Attempts
 	if attempts < 1 {
@@ -469,7 +476,7 @@ func (e *Engine) fetch(ctx context.Context, provider Provider, translated Transl
 		if !failure.Retryable || attempt >= attempts || ctx.Err() != nil {
 			return Batch{}, failure
 		}
-		delay := e.delay(attempt)
+		delay := e.retryWait(attempt, failure.RetryAfter)
 		if delay <= 0 {
 			continue
 		}
@@ -486,6 +493,24 @@ func (e *Engine) delay(attempt int) time.Duration {
 		return e.RetryDelay(attempt)
 	}
 	return time.Duration(attempt) * 250 * time.Millisecond
+}
+
+// retryWait is the wait before the next attempt: the larger of the engine's
+// own backoff for this attempt and the provider's Retry-After hint, floored
+// at zero and capped at maxRetryWait. Waiting stays cancellation-aware in
+// fetch, which selects on ctx.Done while sleeping.
+func (e *Engine) retryWait(attempt int, hint time.Duration) time.Duration {
+	wait := e.delay(attempt)
+	if hint > wait {
+		wait = hint
+	}
+	if wait < 0 {
+		return 0
+	}
+	if wait > maxRetryWait {
+		return maxRetryWait
+	}
+	return wait
 }
 
 func (e *Engine) ceiling() int {
