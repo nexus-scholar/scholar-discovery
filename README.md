@@ -63,6 +63,10 @@ Configure the engine's concurrency, retry attempts, retry delay and record ceili
 
 Register custom implementations of `discovery.Provider` with `discovery.NewRegistry` or `Registry.Register`. Optional provider capabilities include identifier resolution and citation retrieval. `discovery.NewFake` provides an offline provider for tests.
 
+### Crossref cursor paging
+
+Since August 2026 Crossref requires every cursor follow-up request to resend all original parameters, returns a different `next-cursor` per page, and rejects cursors combined with `issued`/`published` sorting. The Crossref adapter rebuilds its full parameter set (`query`, `filter`, `rows`, `select`, and configured `mailto`) on every fetch, follows each page's `next-cursor`, and never sends a sort, so no caller change is needed.
+
 ## Current limitations
 
 The API retains the original purpose categories and query/validation limits. Progress reports accepted pages, not durable checkpoints or every lifecycle event; final duplicate annotations are computed when the run completes. Normalized fields and matching policies are not yet generally extensible. Search plans report unsupported filters but do not enforce a strict mode. Persistence, job queues, and cross-process rate limiting are application responsibilities.

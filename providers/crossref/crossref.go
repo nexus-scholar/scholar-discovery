@@ -106,6 +106,11 @@ func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQue
 	if pageSize < 1 {
 		pageSize = discovery.DefaultPageSize
 	}
+	// Crossref's Aug 2026 cursor rules: every cursor request must resend
+	// all original parameters, next-cursor changes per page, and cursors
+	// cannot combine with issued/published sorting. Rebuilding from
+	// translated.Params (+rows/select/mailto) on every Fetch, reading
+	// next-cursor below, and never sending sort complies with all three.
 	values := url.Values{}
 	for _, param := range translated.Params {
 		values.Set(param.Name, param.Value)
