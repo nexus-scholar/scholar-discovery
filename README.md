@@ -4,6 +4,14 @@ A Go library for planning and executing searches across scholarly metadata provi
 
 Built-in adapters: OpenAlex, Crossref, Semantic Scholar, arXiv, PubMed and bioRxiv. Provider coverage and supported filters vary. bioRxiv is opt-in when selecting providers.
 
+## Direction and specifications
+
+- [Vision and design principles](docs/VISION.md)
+- [Proposed v1 specification](docs/V1-SPEC.md)
+- [Roadmap and future ideas](docs/ROADMAP.md)
+
+These documents describe plans, not a claim that all features are already implemented.
+
 ## Install
 
 ```sh
