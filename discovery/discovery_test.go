@@ -336,6 +336,31 @@ func TestRunRetriesTemporaryFailuresOnly(t *testing.T) {
 	}
 }
 
+func TestNewEngineOptionsConfigureFields(t *testing.T) {
+	registry := testEngine().Registry
+	plain := NewEngine(registry)
+	if plain.Concurrency != 0 || plain.Attempts != 0 || plain.GlobalCeiling != 0 || plain.RetryDelay != nil {
+		t.Fatalf("defaults changed: %+v", plain)
+	}
+	delay := func(attempt int) time.Duration { return time.Duration(attempt) * time.Second }
+	configured := NewEngine(registry,
+		WithConcurrency(2),
+		WithAttempts(3),
+		WithGlobalCeiling(42),
+		WithRetryDelay(delay),
+		nil, // a nil option is ignored
+	)
+	if configured.Concurrency != 2 || configured.Attempts != 3 || configured.GlobalCeiling != 42 {
+		t.Fatalf("options not applied: %+v", configured)
+	}
+	if configured.RetryDelay == nil || configured.RetryDelay(2) != 2*time.Second {
+		t.Fatal("retry delay option not applied")
+	}
+	if NewEngine(registry, WithRetryDelay(nil)).RetryDelay != nil {
+		t.Fatal("nil retry delay must keep the default (nil) behavior")
+	}
+}
+
 func TestEngineResolvesKnownItemsThroughOptionalResolvers(t *testing.T) {
 	fake := NewFake(Record{ProviderID: "known-id", DOI: "10.1/one", Title: "Known"})
 	fake.Key = "fake"

@@ -59,7 +59,7 @@ func main() {
 
 `Run` blocks until completion; `RunWithProgress` additionally reports accepted records per page. Callbacks run synchronously and are serialized across providers. Use a context for cancellation or timeouts. Applications own durable jobs and persistence.
 
-Configure the engine's concurrency, retry attempts, retry delay and record ceiling using its fields. Configure HTTP clients, credentials, contact email and per-provider request intervals through `providers.Config`. Rate limiting is local to the configured clients and does not coordinate across processes. Respect each provider's terms and published limits.
+Configure the engine's concurrency, retry attempts, retry delay and record ceiling using its fields, or at construction with `discovery.NewEngine` options such as `discovery.WithConcurrency`. Configure HTTP clients, credentials, contact email, per-provider request intervals, an overall request `Timeout`, and per-provider base-URL overrides (`BaseURLs`) through `providers.Config`. Rate limiting is local to the configured clients and does not coordinate across processes. Respect each provider's terms and published limits.
 
 For PubMed, `providers.Config.PubMedAPIKey` supplies an NCBI API-key lookup sent as `api_key` on ESearch/EFetch (3 requests per second keyless, 10 per second with a key); the default pacing stays at the keyless 333ms interval unless overridden via `Intervals`. NCBI expects the `tool` and contact email sent with E-utilities requests to be registered, so applications using `pubmed.Config` directly should set `Tool` (default `NexusScholar`) and `ContactEmail` to their registered values.
 
