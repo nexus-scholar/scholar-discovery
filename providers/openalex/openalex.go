@@ -243,7 +243,10 @@ func (w openAlexWork) record() discovery.Record {
 	if record.URL == "" && record.DOI != "" {
 		record.URL = "https://doi.org/" + record.DOI
 	}
-	record.OpenAccess = w.OpenAccess != nil && w.OpenAccess.IsOA
+	if w.OpenAccess != nil {
+		isOA := w.OpenAccess.IsOA
+		record.OpenAccess = &isOA
+	}
 	if record.ProviderID == "" {
 		record.ProviderID = record.DOI
 	}

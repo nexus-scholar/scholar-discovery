@@ -329,8 +329,10 @@ func (e atomEntry) record() discovery.Record {
 	record := discovery.Record{
 		Provider: Key, ProviderID: arxivID(e.ID), Title: collapse(e.Title),
 		DOI: discovery.NormalizeDOI(e.DOI), Abstract: collapse(e.Summary),
-		Authors: []string{}, OpenAccess: true, Type: "preprint",
+		Authors: []string{}, Type: "preprint",
 	}
+	openAccess := true
+	record.OpenAccess = &openAccess
 	for _, author := range e.Authors {
 		if name := collapse(author.Name); name != "" {
 			record.Authors = append(record.Authors, name)

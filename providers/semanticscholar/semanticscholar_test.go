@@ -186,11 +186,11 @@ func TestFetchSendsTranslatedFiltersAndNormalizesRecords(t *testing.T) {
 		first.Title != "Multispectral weed segmentation" || first.Year == nil || *first.Year != 2023 ||
 		first.Abstract != "Weed segmentation with UAVs." || first.Venue != "Remote Sensing" ||
 		first.Type != "JournalArticle" || len(first.Authors) != 1 || first.Authors[0] != "Ada Rossi" ||
-		!first.OpenAccess || first.URL != "https://www.semanticscholar.org/paper/abc123" {
+		first.OpenAccess == nil || !*first.OpenAccess || first.URL != "https://www.semanticscholar.org/paper/abc123" {
 		t.Fatalf("unexpected record: %+v", first)
 	}
 	second := batch.Records[1]
-	if second.ProviderID != "def456" || second.Abstract != "" || second.DOI != "" || second.Year != nil || second.OpenAccess {
+	if second.ProviderID != "def456" || second.Abstract != "" || second.DOI != "" || second.Year != nil || second.OpenAccess == nil || *second.OpenAccess {
 		t.Fatalf("missing fields were invented: %+v", second)
 	}
 }
@@ -310,7 +310,7 @@ func TestResolveByDOI(t *testing.T) {
 		t.Fatal(err)
 	}
 	if record.ProviderID != "abc123" || record.DOI != "10.1000/abc" || record.Title != "Resolved paper" ||
-		record.Year == nil || *record.Year != 2020 || len(record.Authors) != 1 || !record.OpenAccess ||
+		record.Year == nil || *record.Year != 2020 || len(record.Authors) != 1 || record.OpenAccess == nil || !*record.OpenAccess ||
 		record.URL != "https://example.org/resolved.pdf" {
 		t.Fatalf("unexpected resolved record: %+v", record)
 	}
@@ -358,6 +358,28 @@ func TestDescriptorDeclaresHonestCapabilities(t *testing.T) {
 	raw, err := json.Marshal(caps)
 	if err != nil || !strings.Contains(string(raw), `"boolean_operators":true`) || !strings.Contains(string(raw), `"language_filter":false`) {
 		t.Fatalf("capability contract changed: %s %v", raw, err)
+	}
+}
+
+func TestResolveLeavesOpenAccessUnknownWhenUnreported(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"paperId": "xyz789",
+			"title": "Unreported access paper",
+			"year": 2021,
+			"externalIds": {"DOI": "10.1000/xyz"},
+			"authors": [{"name": "Ada Rossi"}]
+		}`))
+	}))
+	defer server.Close()
+
+	provider := New(Config{Enabled: true, BaseURL: server.URL})
+	record, err := provider.Resolve(context.Background(), discovery.Identifier{DOI: "10.1000/xyz"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.OpenAccess != nil {
+		t.Fatalf("unreported isOpenAccess must stay unknown, got %v", *record.OpenAccess)
 	}
 }
 

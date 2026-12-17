@@ -102,10 +102,11 @@ func TestFetchSendsTranslatedFiltersAndNormalizesRecords(t *testing.T) {
 	if first.Provider != Key || first.ProviderID != "W123" || first.DOI != "10.1000/abc" ||
 		first.Title != "Multispectral weed segmentation" || first.Year == nil || *first.Year != 2023 ||
 		first.Abstract != "Weed segmentation with UAVs" || first.Venue != "Remote Sensing" ||
-		len(first.Authors) != 2 || !first.OpenAccess || first.URL != "https://example.org/article" {
+		len(first.Authors) != 2 || first.OpenAccess == nil || !*first.OpenAccess || first.URL != "https://example.org/article" {
 		t.Fatalf("unexpected record: %+v", first)
 	}
-	if batch.Records[1].Abstract != "" || batch.Records[1].DOI != "" {
+	if batch.Records[1].Abstract != "" || batch.Records[1].DOI != "" ||
+		batch.Records[1].OpenAccess == nil || *batch.Records[1].OpenAccess {
 		t.Fatalf("missing fields were invented: %+v", batch.Records[1])
 	}
 }
@@ -183,6 +184,9 @@ func TestResolveByDOI(t *testing.T) {
 	}
 	if record.ProviderID != "W123" || record.DOI != "10.1000/abc" || record.Title != "Resolved" {
 		t.Fatalf("unexpected resolved record: %+v", record)
+	}
+	if record.OpenAccess != nil {
+		t.Fatalf("missing open_access object must stay unknown, got %v", *record.OpenAccess)
 	}
 	if _, err := provider.Resolve(context.Background(), discovery.Identifier{}); err == nil {
 		t.Fatal("expected an invalid identifier refusal")

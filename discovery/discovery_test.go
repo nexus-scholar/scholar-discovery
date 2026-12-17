@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -123,6 +124,27 @@ func TestTitleKeyKeepsNonLatinTitles(t *testing.T) {
 	}
 	if duplicates := annotateDuplicates(records); duplicates != 1 {
 		t.Fatalf("duplicate count = %d, want 1", duplicates)
+	}
+}
+
+func TestRecordOpenAccessSerializesTriState(t *testing.T) {
+	open, closed := true, false
+	for _, tc := range []struct {
+		name   string
+		record Record
+		want   string
+	}{
+		{"unknown", Record{ProviderID: "1", Title: "Unknown"}, `"open_access":null`},
+		{"open", Record{ProviderID: "2", Title: "Open", OpenAccess: &open}, `"open_access":true`},
+		{"closed", Record{ProviderID: "3", Title: "Closed", OpenAccess: &closed}, `"open_access":false`},
+	} {
+		raw, err := json.Marshal(tc.record)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if !strings.Contains(string(raw), tc.want) {
+			t.Errorf("%s marshaled as %s, want substring %s", tc.name, raw, tc.want)
+		}
 	}
 }
 

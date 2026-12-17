@@ -275,7 +275,7 @@ func TestFetchSendsBothCallsAndNormalizesRecords(t *testing.T) {
 	if first.Provider != Key || first.ProviderID != "111" || first.DOI != "10.1000/abc" ||
 		first.Title != "Multispectral weed segmentation" || first.Year == nil || *first.Year != 2023 ||
 		first.Abstract != "BACKGROUND: Weeds are hard to segment. RESULTS: UAV imagery improved accuracy." ||
-		first.Venue != "Journal of Weed Science" || first.Type != "Journal Article" || first.OpenAccess ||
+		first.Venue != "Journal of Weed Science" || first.Type != "Journal Article" || first.OpenAccess != nil ||
 		len(first.Authors) != 3 || first.Authors[0] != "Ada Rossi" || first.Authors[1] != "B Chen" || first.Authors[2] != "Weed Consortium" ||
 		first.URL != "https://pubmed.ncbi.nlm.nih.gov/111/" {
 		t.Fatalf("unexpected record: %+v", first)

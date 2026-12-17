@@ -379,8 +379,10 @@ func (e detailsEntry) record() discovery.Record {
 	record := discovery.Record{
 		Provider: Key, ProviderID: doi, Title: collapse(e.Title),
 		DOI: doi, Abstract: collapse(e.Abstract), Authors: []string{},
-		OpenAccess: true, Type: "preprint",
+		Type: "preprint",
 	}
+	openAccess := true
+	record.OpenAccess = &openAccess
 	if year := dateYear(e.Date); year != nil {
 		record.Year = year
 	}
