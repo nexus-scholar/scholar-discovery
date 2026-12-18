@@ -48,7 +48,8 @@ type Plan struct {
 	// TotalLimit is the validated per-run record cap from the request
 	// (zero means no run cap). Stored so a persisted plan carries its budget.
 	TotalLimit int `json:"total_limit"`
-	// SchemaVersion versions the persisted plan shape. Plan stamps it 1.
+	// SchemaVersion versions the persisted plan shape. Plan stamps it 1;
+	// versions above 1 are refused at Run entry (legs skipped, no fetch).
 	// A legacy persisted plan written before this field existed decodes
 	// with 0 (the absent field), still unmarshals and still runs (Run
 	// revalidates regardless of digest), but see ComputedDigest: a
@@ -667,6 +668,17 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 func (e *Engine) revalidatePlanForRun(plan Plan) (Plan, map[int]any) {
 	effective := plan
 	effective.Legs = append([]PlannedLeg(nil), plan.Legs...)
+	if effective.SchemaVersion > 1 {
+		// A future persisted shape must not silently execute under this
+		// version's semantics: skip every runnable leg (legacy 0 and
+		// current 1 run normally). The loop below cleans the reasons.
+		for index := range effective.Legs {
+			if !effective.Legs[index].Skipped {
+				effective.Legs[index].Skipped = true
+				effective.Legs[index].SkipReason = fmt.Sprintf("unsupported plan schema_version %d; re-plan with this version", effective.SchemaVersion)
+			}
+		}
+	}
 	if effective.TotalLimit < 0 {
 		effective.TotalLimit = 0
 	} else if effective.TotalLimit > 1_000_000 {
