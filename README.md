@@ -1,18 +1,10 @@
 # Scholar Discovery
 
-A Go library for planning and executing searches across scholarly metadata providers. Extracted from Nexus Scholar; this is an early-stage API and may change.
+Search scholarly sources from Go. Preview how each source interprets your question, retrieve records, and see where coverage ends.
+
+**[Documentation](guide/README.md)** · [Quickstart](guide/start.md) · [Research workflows](guide/workflows.md) · [Agent guide](guide/agents.md)
 
 Built-in adapters: OpenAlex, Crossref, Semantic Scholar, arXiv, PubMed and bioRxiv. Provider coverage and supported filters vary. bioRxiv is opt-in when selecting providers.
-
-## Direction and specifications
-
-- [Vision and design principles](docs/VISION.md)
-- [Proposed v1 specification](docs/V1-SPEC.md)
-- [Roadmap and future ideas](docs/ROADMAP.md)
-
-These documents describe plans, not a claim that all features are already implemented.
-
-Contributors and maintainers: see [CONTRIBUTING.md](CONTRIBUTING.md) for the lightweight development and release workflow. Agent instructions live in [AGENTS.md](AGENTS.md).
 
 ## Install
 
@@ -76,15 +68,19 @@ Register custom implementations of `discovery.Provider` with `discovery.NewRegis
 - **OpenAlex:** without an API key, requests share a $0.10/day budget across the caller's IP address — too small for production use. A free key gets its own $1/day budget and can be created programmatically via `POST https://api.openalex.org/api-keys`. Set a key lookup through `providers.Config.OpenAlexAPIKey`; the OpenAlex descriptor reports `Credential: "present"` with a key and `"keyless_shared_budget"` without one.
 - **Semantic Scholar:** a key is strongly recommended — the shared keyless pool throttles requests with HTTP 429 responses. Set a key lookup through `providers.Config.SemanticScholarAPIKey`.
 
-See [Provider capabilities, credentials, and limitations](docs/PROVIDERS.md) for the per-provider capability matrix, credential model, request pacing, and translation disclosures.
+See [Choosing sources](guide/sources.md) and [Configuration](guide/configuration.md) for filter support, credentials and request pacing.
 
 ## Crossref cursor paging
 
-Since August 2026 Crossref requires every cursor follow-up request to resend all original parameters, returns a different `next-cursor` per page, and rejects cursors combined with `issued`/`published` sorting. The Crossref adapter rebuilds its full parameter set (`query`, `filter`, `rows`, `select`, and configured `mailto`) on every fetch, follows each page's `next-cursor`, and never sends a sort, so no caller change is needed.
+Crossref resends the original search parameters with each page's cursor. You can request `relevance` or `most_cited`. Crossref rejects publication-date sorting with cursors, so `newest` appears as unapplied.
 
-## Current limitations
+## Search controls
 
-The API retains the original purpose categories and query/validation limits. Progress reports accepted pages, not durable checkpoints or every lifecycle event; final duplicate annotations are computed when the run completes. Normalized fields and matching policies are not yet generally extensible. Search plans report unsupported filters but do not enforce a strict mode. Persistence, job queues, and cross-process rate limiting are application responsibilities.
+Use `Request.Strict` to [check requested filters during planning](guide/queries.md#checking-a-plan). Inspect skipped sources and translation notes separately. `Limit` applies per source and `TotalLimit` applies across the run. See [Reading results](guide/results.md) for stopping reasons and duplicate handling.
+
+## Contributor resources
+
+[Contributing](CONTRIBUTING.md) · [Design and maintenance](docs/README.md) · [Repository instructions](AGENTS.md)
 
 ## License
 

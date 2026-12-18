@@ -27,4 +27,4 @@ Its contribution is the combination of a portable search model, provider-aware p
 
 The library is not a literature-review author, source-quality judge, full-text repository, reference manager, hosted search service, or guarantee of exhaustive coverage. Search results and abstracts are untrusted source data, not instructions to an agent.
 
-See [V1 specification](V1-SPEC.md) for the proposed first usable release and [Roadmap](ROADMAP.md) for ideas deliberately deferred.
+See the [v1 proposal](V1-SPEC.md) and [open issues](https://github.com/nexus-scholar/scholar-discovery/issues) for scope and priorities.

@@ -1,0 +1,50 @@
+site_name: Scholar Discovery
+site_description: Search scholarly sources, verify papers and document research workflows.
+site_url: https://nexus-scholar.github.io/scholar-discovery/
+repo_url: https://github.com/nexus-scholar/scholar-discovery
+docs_dir: guide
+site_dir: site
+theme:
+  name: material
+  icon:
+    logo: material/book-search-outline
+  palette:
+    - scheme: default
+      primary: white
+      accent: deep orange
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - scheme: slate
+      primary: black
+      accent: deep orange
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+  features:
+    - navigation.sections
+    - navigation.expand
+    - navigation.footer
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+markdown_extensions:
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - toc:
+      permalink: true
+nav:
+  - Home: README.md
+  - Getting started:
+      - Your first search: start.md
+      - Configure live access: configuration.md
+  - Searching:
+      - Build a query: queries.md
+      - Choose your sources: sources.md
+      - Read results: results.md
+  - Research:
+      - Follow citations: citations.md
+      - Review workflows: workflows.md
+  - Applications:
+      - Agent instructions: agents.md
+      - Test an integration: integration.md
