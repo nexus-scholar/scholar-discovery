@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -326,6 +327,124 @@ func TestFetchSendsTypeFilterAndSort(t *testing.T) {
 	}
 	if seen.Get("sort") != "cited_by_count:desc" {
 		t.Fatalf("sort = %q, want cited_by_count:desc", seen.Get("sort"))
+	}
+}
+
+func TestRebuildAbstract(t *testing.T) {
+	maxInt := int(^uint(0) >> 1)
+	for _, tc := range []struct {
+		name  string
+		index map[string][]int
+		want  string
+	}{
+		{"nil index", nil, ""},
+		{"empty index", map[string][]int{}, ""},
+		{"no positions", map[string][]int{"a": nil}, ""},
+		{"only negative positions", map[string][]int{"a": {-3, -1}}, ""},
+		{"legitimate contiguous", map[string][]int{
+			"Weed": {0}, "segmentation": {1}, "with": {2}, "UAVs": {3},
+		}, "Weed segmentation with UAVs"},
+		{"positions out of order", map[string][]int{
+			"world": {1}, "hello": {0},
+		}, "hello world"},
+		{"repeated word", map[string][]int{
+			"a": {2, 0}, "b": {1},
+		}, "a b a"},
+		{"negative positions ignored", map[string][]int{
+			"a": {-1, 0}, "b": {1},
+		}, "a b"},
+		{"small gap joins present words", map[string][]int{
+			"a": {0}, "c": {2},
+		}, "a c"},
+		{"duplicate position same word", map[string][]int{
+			"a": {0, 0}, "b": {1},
+		}, "a b"},
+		{"highest at span cap", map[string][]int{"x": {10_000}}, "x"},
+		{"huge position", map[string][]int{"x": {1_000_000_000}}, ""},
+		{"max int position", map[string][]int{"x": {maxInt}}, ""},
+		{"sparse huge gap", map[string][]int{
+			"a": {0}, "b": {1_000_000},
+		}, ""},
+		{"just beyond span cap", map[string][]int{"x": {10_001}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := rebuildAbstract(tc.index); got != tc.want {
+				t.Fatalf("rebuildAbstract(%v) = %q, want %q", tc.index, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRebuildAbstractDuplicatePositionAcrossWords(t *testing.T) {
+	// Either word may win the contested position (map iteration order, as
+	// before); the result must be exactly one of them, never both or garbled.
+	got := rebuildAbstract(map[string][]int{"a": {0}, "b": {0}})
+	if got != "a" && got != "b" {
+		t.Fatalf("rebuildAbstract(duplicate position) = %q, want %q or %q", got, "a", "b")
+	}
+}
+
+func TestRebuildAbstractLongDenseIndexBeyondSpanCap(t *testing.T) {
+	// A genuinely long index passes on its entry count (highest <=
+	// 4*totalPositions) even though it exceeds the tiny-index span cap.
+	const n = 20_000
+	index := make(map[string][]int, n)
+	var want strings.Builder
+	for i := 0; i < n; i++ {
+		word := "word" + strconv.Itoa(i)
+		index[word] = []int{i}
+		if i > 0 {
+			want.WriteByte(' ')
+		}
+		want.WriteString(word)
+	}
+	if got := rebuildAbstract(index); got != want.String() {
+		t.Fatalf("rebuildAbstract(long dense index) mismatch: got %d bytes, want %d", len(got), want.Len())
+	}
+}
+
+func TestRebuildAbstractSpanRelativeToEntryCount(t *testing.T) {
+	// 3,000 entries (positions 0..2998 plus one claimed highest) give a
+	// bound of max(10,000, 4*3,000) = 12,000: exactly at it passes, one
+	// beyond it drops the abstract.
+	build := func(highest int) map[string][]int {
+		index := make(map[string][]int, 3000)
+		for i := 0; i < 2999; i++ {
+			index["word"+strconv.Itoa(i)] = []int{i}
+		}
+		index["last"] = []int{highest}
+		return index
+	}
+	if got := rebuildAbstract(build(12_000)); got == "" || !strings.HasSuffix(got, " last") {
+		t.Fatalf("highest at 4*total bound: got %d bytes, want full abstract ending in %q", len(got), " last")
+	}
+	if got := rebuildAbstract(build(12_001)); got != "" {
+		t.Fatalf("highest beyond 4*total bound: got %d bytes, want dropped abstract", len(got))
+	}
+}
+
+func TestFetchDropsAbstractWithPathologicalPosition(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"meta":{"count":1},"results":[` +
+			`{"id":"https://openalex.org/W999","title":"Bomb abstract",` +
+			`"abstract_inverted_index":{"x":[1000000000]},"type":"article"}]}`))
+	}))
+	defer server.Close()
+
+	provider := New(Config{Enabled: true, BaseURL: server.URL})
+	batch, err := provider.Fetch(context.Background(), discovery.TranslatedQuery{Provider: Key}, discovery.Cursor{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Records) != 1 {
+		t.Fatalf("records = %d, want 1", len(batch.Records))
+	}
+	if got := batch.Records[0].Abstract; got != "" {
+		t.Fatalf("abstract = %q, want %q (pathological position dropped)", got, "")
+	}
+	if batch.Records[0].Title != "Bomb abstract" {
+		t.Fatalf("record mangled alongside dropped abstract: %+v", batch.Records[0])
 	}
 }
 
