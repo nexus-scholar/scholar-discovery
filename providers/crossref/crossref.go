@@ -51,7 +51,7 @@ func (p *Provider) Describe() discovery.Descriptor {
 		Key: Key, Label: "Crossref", Version: "crossref-v1",
 		Available:  p.config.Enabled,
 		Purposes:   []string{discovery.PurposeHarvest, discovery.PurposeExploratory, discovery.PurposeRecall},
-		Credential: "not_required",
+		Credential: discovery.CredentialNotRequired,
 		Capabilities: discovery.Capabilities{
 			Search: true, BooleanOperators: false, FieldedSearch: false, YearRange: true,
 			LanguageFilter: false, OpenAccessFilter: false, CursorPaging: true, ResolveByDOI: true, ResolveByID: false,
@@ -85,11 +85,11 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 	filters := []string{}
 	if query.FromYear != nil {
 		filters = append(filters, "from-pub-date:"+strconv.Itoa(*query.FromYear)+"-01-01")
-		translated.Applied = append(translated.Applied, "from_year")
+		translated.Applied = append(translated.Applied, discovery.DimensionFromYear)
 	}
 	if query.ToYear != nil {
 		filters = append(filters, "until-pub-date:"+strconv.Itoa(*query.ToYear)+"-12-31")
-		translated.Applied = append(translated.Applied, "to_year")
+		translated.Applied = append(translated.Applied, discovery.DimensionToYear)
 	}
 	if tokens := normalizedTokens(query.Types); len(tokens) > 0 {
 		mapped, unmapped := mapTypes(tokens)
@@ -99,18 +99,18 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 			for _, value := range mapped {
 				filters = append(filters, "type:"+value)
 			}
-			translated.Applied = append(translated.Applied, "types")
+			translated.Applied = append(translated.Applied, discovery.DimensionTypes)
 		} else {
-			translated.Unapplied = append(translated.Unapplied, "types")
+			translated.Unapplied = append(translated.Unapplied, discovery.DimensionTypes)
 			translated.Notes = append(translated.Notes, fmt.Sprintf("Crossref cannot express requested type(s) %s with its type filter; no type filter was sent", strings.Join(unmapped, ", ")))
 		}
 	}
 	if len(query.Languages) > 0 {
-		translated.Unapplied = append(translated.Unapplied, "languages")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionLanguages)
 		translated.Notes = append(translated.Notes, "Crossref cannot filter by language; the requested languages remain plan metadata")
 	}
 	if query.OpenAccess {
-		translated.Unapplied = append(translated.Unapplied, "open_access")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionOpenAccess)
 		translated.Notes = append(translated.Notes, "Crossref cannot filter for open access; no access claim is made for its records")
 	}
 	translated.Params = []discovery.Param{{Name: "query", Value: translated.Query}}
@@ -125,9 +125,9 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 		translated.Params = append(translated.Params,
 			discovery.Param{Name: "sort", Value: field},
 			discovery.Param{Name: "order", Value: order})
-		translated.Applied = append(translated.Applied, "sort")
+		translated.Applied = append(translated.Applied, discovery.DimensionSort)
 	} else if unapplied {
-		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionSort)
 		translated.Notes = append(translated.Notes, note)
 	}
 	return translated, nil
@@ -325,8 +325,8 @@ func (p *Provider) mailto() string {
 // Tokens outside the closed vocabulary likewise have no mapping, and any
 // unmapped token makes the whole dimension unapplied.
 var crossrefTypes = map[string]string{
-	"article": "journal-article", "book": "book", "dataset": "dataset",
-	"dissertation": "dissertation",
+	discovery.TypeArticle: "journal-article", discovery.TypeBook: "book", discovery.TypeDataset: "dataset",
+	discovery.TypeDissertation: "dissertation",
 }
 
 // mapTypes returns the Crossref type IDs for the requested tokens in
@@ -351,13 +351,14 @@ func mapTypes(tokens []string) (mapped, unmapped []string) {
 // preset reports neither applied nor unapplied.
 func crossrefSort(preset string) (field, order string, unapplied bool, note string) {
 	switch strings.ToLower(strings.TrimSpace(preset)) {
-	case "":
+	case discovery.SortDefault:
 		return "", "", false, ""
-	case "relevance":
+	case discovery.SortRelevance:
+		// Crossref's own sort parameter value, not the query preset.
 		return "relevance", "desc", false, ""
-	case "most_cited":
+	case discovery.SortMostCited:
 		return "is-referenced-by-count", "desc", false, ""
-	case "newest":
+	case discovery.SortNewest:
 		return "", "", true, "Crossref rejects cursors combined with issued/published sorting (HTTP 400) and this adapter always cursor-pages, so newest-first ordering cannot be sent"
 	default:
 		return "", "", true, fmt.Sprintf("Crossref has no sort for preset %q; no sort was sent", strings.TrimSpace(preset))

@@ -48,6 +48,16 @@ type Plan struct {
 	// TotalLimit is the validated per-run record cap from the request
 	// (zero means no run cap). Stored so a persisted plan carries its budget.
 	TotalLimit int `json:"total_limit"`
+	// SchemaVersion versions the persisted plan shape. Plan stamps it 1.
+	// A legacy persisted plan written before this field existed decodes
+	// with 0 (the absent field), still unmarshals and still runs (Run
+	// revalidates regardless of digest), but see ComputedDigest: a
+	// legacy plan's stored pre-freeze digest is unverifiable against
+	// the freeze digest, because 0 is now serialized into the digest
+	// input where pre-freeze digests had no such field. Result carries
+	// the plan (Result.Plan), so a serialized Result records the same
+	// schema version for the plan it executed.
+	SchemaVersion int `json:"schema_version"`
 }
 
 type LegResult struct {
@@ -230,7 +240,7 @@ func (e *Engine) Providers() []Descriptor {
 // re-registering a provider key in between would feed the older translation
 // to the newer provider's Fetch. Re-plan after changing the registry.
 func (e *Engine) Plan(request Request) (Plan, error) {
-	plan := Plan{Purpose: request.Purpose, Warnings: []string{}}
+	plan := Plan{Purpose: request.Purpose, SchemaVersion: 1, Warnings: []string{}}
 	if request.Purpose != "" && !ValidPurpose(request.Purpose) {
 		return plan, invalid("purpose", "use harvest, exploratory or recall")
 	}
@@ -297,24 +307,24 @@ func (e *Engine) Plan(request Request) (Plan, error) {
 // Structural approximations (for example boolean_operators) are not listed.
 // A sort of "relevance" is the default ordering and counts as a no-op, not a
 // requested dimension (see dimensionRequested), matching the fake provider.
-var strictDimensions = []string{"from_year", "to_year", "year_range", "languages", "open_access", "types", "sort"}
+var strictDimensions = []string{DimensionFromYear, DimensionToYear, DimensionYearRange, DimensionLanguages, DimensionOpenAccess, DimensionTypes, DimensionSort}
 
 func dimensionRequested(dimension string, query Query) bool {
 	switch dimension {
-	case "from_year":
+	case DimensionFromYear:
 		return query.FromYear != nil
-	case "to_year":
+	case DimensionToYear:
 		return query.ToYear != nil
-	case "year_range":
+	case DimensionYearRange:
 		return query.FromYear != nil || query.ToYear != nil
-	case "languages":
+	case DimensionLanguages:
 		return len(query.Languages) > 0
-	case "open_access":
+	case DimensionOpenAccess:
 		return query.OpenAccess
-	case "types":
+	case DimensionTypes:
 		return len(query.Types) > 0
-	case "sort":
-		return query.Sort != "" && query.Sort != "relevance"
+	case DimensionSort:
+		return query.Sort != SortDefault && query.Sort != SortRelevance
 	}
 	return false
 }
@@ -345,7 +355,7 @@ func strictError(plan Plan) error {
 
 func (e *Engine) planLeg(provider Provider, key, purpose string, query Query, limit, pageSize int) PlannedLeg {
 	descriptor := provider.Describe()
-	leg := PlannedLeg{Provider: key, Label: descriptor.Label, CapSource: "request"}
+	leg := PlannedLeg{Provider: key, Label: descriptor.Label, CapSource: CapSourceRequest}
 	switch {
 	case !descriptor.Available:
 		leg.Skipped = true
@@ -363,10 +373,10 @@ func (e *Engine) planLeg(provider Provider, key, purpose string, query Query, li
 	}
 	leg.Cap = limit
 	if max := descriptor.Capabilities.MaxRecords; max > 0 && max < leg.Cap {
-		leg.Cap, leg.CapSource = max, "provider_ceiling"
+		leg.Cap, leg.CapSource = max, CapSourceProviderCeiling
 	}
 	if ceiling := e.ceiling(); ceiling < leg.Cap {
-		leg.Cap, leg.CapSource = ceiling, "engine_ceiling"
+		leg.Cap, leg.CapSource = ceiling, CapSourceEngineCeiling
 	}
 	leg.PageSize = pageSize
 	maxPage := descriptor.Capabilities.MaxPageSize
@@ -464,16 +474,17 @@ const ProgressPage = "page"
 // and record pointers are cloned at report time), so a callback may freely
 // mutate or retain them without affecting the final Result. Callbacks
 // are serialized and run synchronously; they should return promptly. See
-// RunWithProgress for ordering and cancellation semantics. The Event field
-// is tagged json:"event" while the older fields keep their untagged
-// (capitalized) keys, so existing serialized Progress values are unchanged
-// apart from the added key; a Progress deserialized from an older payload
-// has an empty Event.
+// RunWithProgress for ordering and cancellation semantics. All fields use
+// snake_case JSON keys (event, provider, records, fetched). Payloads
+// written before the freeze used capitalized keys for Provider, Records
+// and Fetched (and had no Event); Go's case-insensitive field matching
+// still decodes those legacy payloads, and a Progress deserialized from
+// one has an empty Event.
 type Progress struct {
-	Event    string `json:"event"`
-	Provider string
-	Records  []Record
-	Fetched  int
+	Event    string   `json:"event"`
+	Provider string   `json:"provider"`
+	Records  []Record `json:"records"`
+	Fetched  int      `json:"fetched"`
 }
 
 // RunWithProgress executes a plan and reports accepted records as pages arrive.
@@ -579,9 +590,9 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 			result.Legs[index].Notes = appendNote(result.Legs[index].Notes, "leg cap is not positive at run entry; leg stopped capped without fetching")
 		}
 	}
-	concurrency := e.Concurrency
-	if concurrency < 1 {
-		concurrency = 4
+	concurrency := 4
+	if e != nil && e.Concurrency >= 1 {
+		concurrency = e.Concurrency
 	}
 	slots := make(chan struct{}, concurrency)
 	var budget *runBudget
@@ -675,7 +686,7 @@ func (e *Engine) revalidatePlanForRun(plan Plan) (Plan, map[int]any) {
 		if legitMax > 1_000_000 {
 			legitMax = 1_000_000
 		}
-		legitSource := "engine_ceiling"
+		legitSource := CapSourceEngineCeiling
 		maxPageSize := MaxPageSize
 		if provider, ok := e.lookupProvider(leg.Provider); ok {
 			descriptor, recovered := describeRecovered(provider)
@@ -687,7 +698,7 @@ func (e *Engine) revalidatePlanForRun(plan Plan) (Plan, map[int]any) {
 				maxPageSize = max
 			}
 			if max := descriptor.Capabilities.MaxRecords; max > 0 && max < legitMax {
-				legitMax, legitSource = max, "provider_ceiling"
+				legitMax, legitSource = max, CapSourceProviderCeiling
 			}
 		}
 		if leg.Cap <= 0 {
@@ -1176,9 +1187,9 @@ func maxPagesPerLeg(legCap int) int {
 const maxRetryWait = 30 * time.Second
 
 func (e *Engine) fetch(ctx context.Context, provider Provider, translated TranslatedQuery, cursor Cursor, pageSize int) (Batch, error) {
-	attempts := e.Attempts
-	if attempts < 1 {
-		attempts = 2
+	attempts := 2
+	if e != nil && e.Attempts >= 1 {
+		attempts = e.Attempts
 	}
 	for attempt := 1; ; attempt++ {
 		batch, err := provider.Fetch(ctx, translated, cursor, pageSize)
@@ -1202,7 +1213,7 @@ func (e *Engine) fetch(ctx context.Context, provider Provider, translated Transl
 }
 
 func (e *Engine) delay(attempt int) time.Duration {
-	if e.RetryDelay != nil {
+	if e != nil && e.RetryDelay != nil {
 		return e.RetryDelay(attempt)
 	}
 	return time.Duration(attempt) * 250 * time.Millisecond
@@ -1227,7 +1238,7 @@ func (e *Engine) retryWait(attempt int, hint time.Duration) time.Duration {
 }
 
 func (e *Engine) ceiling() int {
-	if e.GlobalCeiling > 0 {
+	if e != nil && e.GlobalCeiling > 0 {
 		return e.GlobalCeiling
 	}
 	return GlobalCeiling
@@ -1293,6 +1304,13 @@ func annotateDuplicates(records []Record) int {
 
 // ComputedDigest recomputes the plan digest from its content so a persisted
 // plan can be checked for tampering rather than trusted by its stored label.
+//
+// Legacy note: a plan persisted before SchemaVersion existed decodes with
+// SchemaVersion 0. The freeze digest always serializes schema_version
+// (even 0), where pre-freeze digests had no such field, so ComputedDigest
+// on a legacy plan differs from its stored pre-freeze digest: for
+// SchemaVersion 0 plans the stored digest is unverifiable. Such plans
+// still run, because Run revalidates a plan regardless of its digest.
 func (p Plan) ComputedDigest() string {
 	p.Digest = ""
 	return planDigest(p)
@@ -1300,12 +1318,13 @@ func (p Plan) ComputedDigest() string {
 
 func planDigest(plan Plan) string {
 	raw, err := json.Marshal(struct {
-		Purpose    string       `json:"purpose"`
-		Query      Query        `json:"query"`
-		QueryText  string       `json:"query_text"`
-		Legs       []PlannedLeg `json:"legs"`
-		TotalLimit int          `json:"total_limit"`
-	}{plan.Purpose, plan.Query, plan.QueryText, plan.Legs, plan.TotalLimit})
+		SchemaVersion int          `json:"schema_version"`
+		Purpose       string       `json:"purpose"`
+		Query         Query        `json:"query"`
+		QueryText     string       `json:"query_text"`
+		Legs          []PlannedLeg `json:"legs"`
+		TotalLimit    int          `json:"total_limit"`
+	}{plan.SchemaVersion, plan.Purpose, plan.Query, plan.QueryText, plan.Legs, plan.TotalLimit})
 	if err != nil {
 		return ""
 	}

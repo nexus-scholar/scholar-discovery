@@ -19,7 +19,7 @@ func NewRegistry(providers ...Provider) *Registry {
 }
 
 func (r *Registry) Register(provider Provider) {
-	if provider == nil {
+	if r == nil || provider == nil {
 		return
 	}
 	key := provider.Describe().Key
@@ -28,6 +28,9 @@ func (r *Registry) Register(provider Provider) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.providers == nil {
+		r.providers = map[string]Provider{}
+	}
 	if _, exists := r.providers[key]; !exists {
 		r.order = append(r.order, key)
 	}
@@ -35,6 +38,9 @@ func (r *Registry) Register(provider Provider) {
 }
 
 func (r *Registry) Provider(key string) (Provider, bool) {
+	if r == nil {
+		return nil, false
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	provider, ok := r.providers[key]
@@ -42,6 +48,9 @@ func (r *Registry) Provider(key string) (Provider, bool) {
 }
 
 func (r *Registry) Keys() []string {
+	if r == nil {
+		return nil
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return append([]string(nil), r.order...)
@@ -58,6 +67,9 @@ func (r *Registry) Keys() []string {
 // if a host callback re-entered the registry. Providers registered by such
 // a callback during the calls below are not part of the snapshot.
 func (r *Registry) DefaultKeys() []string {
+	if r == nil {
+		return nil
+	}
 	r.mu.RLock()
 	type entry struct {
 		key      string
@@ -84,6 +96,9 @@ func (r *Registry) DefaultKeys() []string {
 // runs after it is released, so host credential lookups cannot stall or
 // re-enter against the registry lock.
 func (r *Registry) Descriptors() []Descriptor {
+	if r == nil {
+		return []Descriptor{}
+	}
 	r.mu.RLock()
 	providers := make([]Provider, 0, len(r.order))
 	for _, key := range r.order {

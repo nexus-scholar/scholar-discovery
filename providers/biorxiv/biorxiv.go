@@ -97,7 +97,7 @@ func (p *Provider) Describe() discovery.Descriptor {
 		// adapter filters locally, so it stays out of the implicit plan.
 		OptIn:      true,
 		Purposes:   []string{discovery.PurposeHarvest, discovery.PurposeExploratory, discovery.PurposeRecall},
-		Credential: "not_required",
+		Credential: discovery.CredentialNotRequired,
 		Capabilities: discovery.Capabilities{
 			Search: true, BooleanOperators: false, FieldedSearch: false, YearRange: true,
 			LanguageFilter: false, OpenAccessFilter: true, CursorPaging: true, ResolveByDOI: true, ResolveByID: true,
@@ -136,10 +136,10 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 		},
 	}
 	if query.FromYear != nil {
-		translated.Applied = append(translated.Applied, "from_year")
+		translated.Applied = append(translated.Applied, discovery.DimensionFromYear)
 	}
 	if query.ToYear != nil {
-		translated.Applied = append(translated.Applied, "to_year")
+		translated.Applied = append(translated.Applied, discovery.DimensionToYear)
 	}
 	if query.FromYear == nil || query.ToYear == nil {
 		translated.Notes = append(translated.Notes, "without both year bounds the window is very large; each Fetch scans a bounded number of pages and reports more results instead of claiming complete coverage")
@@ -151,21 +151,21 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 		translated.Notes = append(translated.Notes, fmt.Sprintf("dropped %d term(s) with no searchable words", dropped))
 	}
 	if len(query.Languages) > 0 {
-		translated.Unapplied = append(translated.Unapplied, "languages")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionLanguages)
 		translated.Notes = append(translated.Notes, "bioRxiv cannot filter by language; the requested languages remain plan metadata")
 	}
 	if query.OpenAccess {
-		translated.Applied = append(translated.Applied, "open_access")
+		translated.Applied = append(translated.Applied, discovery.DimensionOpenAccess)
 		translated.Notes = append(translated.Notes, "all bioRxiv preprints are open access, so an open-access request needs no filter parameter")
 	}
 	// Types: every bioRxiv record is a preprint, so only an
 	// exactly-{preprint} request is trivially true; any other requested
 	// set cannot be expressed and needs no parameter either way.
-	if types := normalizedTypes(query.Types); len(types) == 1 && types[0] == "preprint" {
-		translated.Applied = append(translated.Applied, "types")
+	if types := normalizedTypes(query.Types); len(types) == 1 && types[0] == discovery.TypePreprint {
+		translated.Applied = append(translated.Applied, discovery.DimensionTypes)
 		translated.Notes = append(translated.Notes, "every bioRxiv record is a preprint, so the requested types=[preprint] is trivially true and needs no filter parameter")
 	} else if len(types) > 0 {
-		translated.Unapplied = append(translated.Unapplied, "types")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionTypes)
 		translated.Notes = append(translated.Notes, "bioRxiv records are all preprints; the requested types ("+strings.Join(types, ", ")+") cannot be expressed exactly, so no type filter was applied")
 	}
 	// Sort: the details API scans a date window by cursor and has no sort
@@ -173,14 +173,14 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 	// nothing and is deliberately reported in neither Applied nor
 	// Unapplied, matching the other adapters' relevance rule.
 	switch strings.ToLower(strings.TrimSpace(query.Sort)) {
-	case "":
-	case "relevance":
+	case discovery.SortDefault:
+	case discovery.SortRelevance:
 		translated.Notes = append(translated.Notes, "bioRxiv has no sort parameter, so a relevance sort is not reported as applied and the date-window scan order is used")
-	case "newest", "most_cited":
-		translated.Unapplied = append(translated.Unapplied, "sort")
+	case discovery.SortNewest, discovery.SortMostCited:
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionSort)
 		translated.Notes = append(translated.Notes, "bioRxiv's details API has no sort parameter (it scans a date window by cursor), so the requested "+strings.ToLower(strings.TrimSpace(query.Sort))+" sort was not applied")
 	default:
-		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionSort)
 		translated.Notes = append(translated.Notes, "the requested sort preset ("+strings.TrimSpace(query.Sort)+") is not expressible by bioRxiv, so no sort was applied")
 	}
 	for _, concept := range concepts {
