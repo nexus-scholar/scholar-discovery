@@ -629,7 +629,11 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 			select {
 			case slots <- struct{}{}:
 			case <-ctx.Done():
-				result.Legs[index] = cancelledLegResult(leg, ctx.Err())
+				if engineBoundExceeded(ctx) {
+					result.Legs[index] = engineBoundLegResult(leg)
+				} else {
+					result.Legs[index] = cancelledLegResult(leg, ctx.Err())
+				}
 				return
 			}
 			defer func() { <-slots }()
@@ -750,6 +754,19 @@ func panickedLegResult(leg PlannedLeg, recovered any) LegResult {
 		Provider: leg.Provider, Status: LegFailed, Cap: leg.Cap, CapSource: leg.CapSource, PageSize: leg.PageSize,
 		Translated: leg.Translated, Notes: append([]string(nil), leg.Translated.Notes...),
 		Error: panicProviderError(leg.Provider, recovered), StartedAt: now, FinishedAt: now,
+	}
+}
+
+// engineBoundLegResult is the leg outcome when the engine runtime bound
+// (not the caller) ended a wait: capped with the bound note, no error.
+func engineBoundLegResult(leg PlannedLeg) LegResult {
+	now := timestamp()
+	notes := append([]string(nil), leg.Translated.Notes...)
+	notes = appendNote(notes, engineRuntimeBoundNote)
+	return LegResult{
+		Provider: leg.Provider, Status: LegCapped, Cap: leg.Cap, CapSource: leg.CapSource, PageSize: leg.PageSize,
+		Translated: leg.Translated, Notes: notes,
+		StartedAt: now, FinishedAt: now,
 	}
 }
 
@@ -1078,13 +1095,18 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 		// is cancelled with its records retained, even when this serve
 		// would otherwise have completed or capped it; the loop-top ctx
 		// check likewise precedes budget reservation, so cancellation
-		// wins over a budget-exhaustion stop when both would fire. The
-		// exception is engine runtime-bound expiry: that is not a caller
-		// cancellation, so those legs fall through to the capped
-		// classifications (or the loop-top runtime-bound stop) instead.
-		if ctx.Err() != nil && !engineBoundExceeded(ctx) {
-			result.Status = LegCancelled
-			result.Error = AsProviderError(leg.Provider, ctx.Err())
+		// wins over a budget-exhaustion stop when both would fire. Engine
+		// runtime-bound expiry is distinguished from caller cancellation:
+		// it ends the leg capped with the bound note (records retained),
+		// never as a cancellation and never as a natural completion.
+		if ctx.Err() != nil {
+			if engineBoundExceeded(ctx) {
+				result.Notes = appendNote(result.Notes, engineRuntimeBoundNote)
+				result.Status = LegCapped
+			} else {
+				result.Status = LegCancelled
+				result.Error = AsProviderError(leg.Provider, ctx.Err())
+			}
 			break
 		}
 		if len(pending) > 0 {
