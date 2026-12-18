@@ -929,6 +929,19 @@ func (b *runBudget) isExhausted() bool {
 	return b.total > 0 && b.committed >= b.total && b.stoppedByCap
 }
 
+// cursorKey is the bounded identity stored in a leg's seen-cursor set: a
+// digest of the token (whose length is provider-controlled and could be
+// megabytes) plus the offset, so retention per seen cursor is O(1) bytes
+// regardless of token size.
+type cursorKey struct {
+	hash   string
+	offset int
+}
+
+func cursorKeyOf(cursor Cursor) cursorKey {
+	return cursorKey{hash: digest([]byte(cursor.Token)), offset: cursor.Offset}
+}
+
 func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, report func(Progress), budget *runBudget) (result LegResult) {
 	result = LegResult{
 		Provider: leg.Provider, Cap: leg.Cap, CapSource: leg.CapSource, PageSize: leg.PageSize,
@@ -942,7 +955,7 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 	// every Next accepted for the following request is added below, so a
 	// later Next matching any of them is a paging cycle (A->B->A), not
 	// just an immediate repeat.
-	seenCursors := map[Cursor]bool{cursor: true}
+	seenCursors := map[cursorKey]bool{cursorKeyOf(cursor): true}
 	zeroAcceptedPages := 0
 	pages := 0
 	var total *int
@@ -1164,7 +1177,7 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			result.Status = LegCapped
 			break
 		}
-		if seenCursors[batch.Next] {
+		if seenCursors[cursorKeyOf(batch.Next)] {
 			result.Notes = appendNote(result.Notes, "provider returned a cursor already seen in this leg; paging stopped before coverage was exhausted")
 			result.Status = LegCapped
 			break
@@ -1174,7 +1187,7 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			result.Status = LegCapped
 			break
 		}
-		seenCursors[batch.Next] = true
+		seenCursors[cursorKeyOf(batch.Next)] = true
 		cursor = batch.Next
 		if fetched >= leg.Cap {
 			result.Status = LegCapped

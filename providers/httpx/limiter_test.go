@@ -83,6 +83,50 @@ func TestLimiterCancelledWaitReclaimsTailSlot(t *testing.T) {
 	}
 }
 
+// Pins the documented non-tail limitation: cancelling a wait whose slot
+// is no longer the tail leaves a one-interval hole (later reservations
+// already computed their delays), bounded by the horizon fail-fast.
+func TestLimiterNonTailCancelLeavesBoundedHole(t *testing.T) {
+	current := time.Unix(0, 0)
+	limiter := NewLimiter(10 * time.Second)
+	delays := []time.Duration{}
+	failNextWait := false
+	limiter.now = func() time.Time { return current }
+	limiter.wait = func(_ context.Context, delay time.Duration) error {
+		delays = append(delays, delay)
+		if failNextWait {
+			failNextWait = false
+			// A later caller reserves the slot after ours, then our wait
+			// is cancelled: ours is no longer the tail, so no reclaim.
+			if err := limiter.Wait(context.Background()); err != nil {
+				t.Fatalf("nested wait: %v", err)
+			}
+			return context.Canceled
+		}
+		current = current.Add(delay)
+		return nil
+	}
+	if err := limiter.Wait(context.Background()); err != nil { // slot t0
+		t.Fatal(err)
+	}
+	failNextWait = true
+	if err := limiter.Wait(context.Background()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	// Nested caller took t0+20s; the t0+10s slot is a hole. The next
+	// caller therefore waits until t0+30s (10s from the nested save), not
+	// the reclaimed t0+10s a tail cancel would have freed.
+	if err := limiter.Wait(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(delays) != 3 || delays[0] != 10*time.Second || delays[1] != 20*time.Second || delays[2] != 10*time.Second {
+		t.Fatalf("delays = %v, want [10s 20s 10s] (non-tail hole preserved)", delays)
+	}
+	if want := time.Unix(0, 0).Add(40 * time.Second); !limiter.next.Equal(want) {
+		t.Fatalf("next = %v, want %v", limiter.next, want)
+	}
+}
+
 func TestLimiterAlreadyCancelledDoesNotReserve(t *testing.T) {
 	current := time.Unix(0, 0)
 	limiter := NewLimiter(time.Hour)

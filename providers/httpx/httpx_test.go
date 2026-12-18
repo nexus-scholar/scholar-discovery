@@ -161,6 +161,8 @@ func TestGetRefusesCrossHostRedirectForCredentialedRequests(t *testing.T) {
 		{"api_key query", "?api_key=secret-key", nil},
 		{"email query", "?email=lab@example.org", nil},
 		{"x-api-key header", "", http.Header{"x-api-key": []string{"secret-key"}}},
+		{"authorization header", "", http.Header{"Authorization": []string{"Bearer secret-token"}}},
+		{"cookie header", "", http.Header{"Cookie": []string{"session=secret-cookie"}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -52,11 +52,15 @@ var errRedirectRefused = errors.New("credentialed redirect refused")
 // credentialParams are the query parameters that carry credentials or contact
 // identifiers for the built-in providers (OpenAlex and PubMed api_key,
 // Crossref mailto, PubMed email). A request carrying any of them, or an
-// x-api-key header (Semantic Scholar), is credentialed for redirect purposes.
+// x-api-key/Authorization/Cookie header, is credentialed for redirect
+// purposes. The header names are also covered for generic Get callers:
+// Go's redirect handling copies custom headers to the redirect target and
+// strips Authorization only on hostname change, so same-hostname/
+// different-port redirects would otherwise leak them.
 var credentialParams = []string{"api_key", "mailto", "email"}
 
 func hasCredentials(request *http.Request) bool {
-	if request.Header.Get("x-api-key") != "" {
+	if request.Header.Get("x-api-key") != "" || request.Header.Get("Authorization") != "" || request.Header.Get("Cookie") != "" {
 		return true
 	}
 	query := request.URL.Query()
@@ -123,8 +127,9 @@ func redirectGuardClient(client *http.Client, credentialed bool) *http.Client {
 // response headers as a parsed duration only — never the raw header value,
 // the URL or the response body.
 //
-// Redirects for credentialed requests (an x-api-key header, or an
-// api_key/mailto/email query parameter) are guarded per request: https->http
+// Redirects for credentialed requests (an x-api-key/Authorization/Cookie
+// header, or an api_key/mailto/email query parameter) are guarded per
+// request: https->http
 // downgrades and cross-host redirects are refused with a non-retryable
 // bad-request error, and the Referer is stripped on same-host redirects. The
 // caller's client is copied, never mutated, and any caller CheckRedirect is
