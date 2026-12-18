@@ -511,6 +511,13 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 	cursor := Cursor{}
 	fetched := 0
 	seenIDs := map[string]bool{}
+	// Request cursors issued in this leg, starting with the initial one:
+	// every Next accepted for the following request is added below, so a
+	// later Next matching any of them is a paging cycle (A->B->A), not
+	// just an immediate repeat.
+	seenCursors := map[Cursor]bool{cursor: true}
+	zeroAcceptedPages := 0
+	pages := 0
 	var total *int
 	// pending buffers the raw records of one fetched batch that no serve has
 	// accepted yet, and batch/batchLen describe that batch. Some providers
@@ -528,6 +535,10 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 	var pending []Record
 	var batch Batch
 	batchLen := 0
+	// batchAccepted counts records accepted from the current fetched batch
+	// across all of its serves; no-progress paging (#26) is judged per
+	// fetched batch, once pending drains, not per serve.
+	batchAccepted := 0
 	for {
 		if ctx.Err() != nil {
 			result.Status = LegCancelled
@@ -572,6 +583,7 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			batch = fetchedBatch
 			batchLen = len(batch.Records)
 			pending = batch.Records
+			batchAccepted = 0
 			if batch.Total != nil {
 				total = batch.Total
 			}
@@ -614,16 +626,26 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 		if len(result.records) > start {
 			report(Progress{Event: ProgressPage, Provider: leg.Provider, Records: append([]Record(nil), result.records[start:]...), Fetched: fetched})
 		}
+		batchAccepted += len(result.records) - start
 		if len(pending) > 0 {
 			// Records from this batch remain buffered; serve them next
 			// without advancing the cursor or fetching again. Reaching the
 			// leg cap leaves the rest unaccepted and ends the leg capped.
+			// No-progress accounting waits until the batch has drained:
+			// intermediate serves that accept nothing are not yet a
+			// zero-progress page.
 			if fetched >= leg.Cap {
 				result.Status = LegCapped
 				break
 			}
 			continue
 		}
+		if batchAccepted > 0 {
+			zeroAcceptedPages = 0
+		} else {
+			zeroAcceptedPages++
+		}
+		pages++
 		if !batch.HasMore {
 			result.Status = LegComplete
 			break
@@ -640,8 +662,24 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			result.Status = LegCapped
 			break
 		}
+		if seenCursors[batch.Next] {
+			result.Notes = appendNote(result.Notes, "provider returned a cursor already seen in this leg; paging stopped before coverage was exhausted")
+			result.Status = LegCapped
+			break
+		}
+		if zeroAcceptedPages >= maxConsecutiveZeroAcceptedPages {
+			result.Notes = appendNote(result.Notes, fmt.Sprintf("provider made no accepted progress for %d consecutive pages; paging stopped before coverage was exhausted", zeroAcceptedPages))
+			result.Status = LegCapped
+			break
+		}
+		seenCursors[batch.Next] = true
 		cursor = batch.Next
 		if fetched >= leg.Cap {
+			result.Status = LegCapped
+			break
+		}
+		if pages > maxPagesPerLeg(leg.Cap) {
+			result.Notes = appendNote(result.Notes, "provider leg reached the maximum pages for its cap; paging stopped before coverage was exhausted")
 			result.Status = LegCapped
 			break
 		}
@@ -650,6 +688,35 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 	result.ReportedTotal = total
 	result.FinishedAt = timestamp()
 	return result
+}
+
+// maxConsecutiveZeroAcceptedPages bounds a leg's consecutive pages that
+// accept nothing new (every record dropped as identifier-less or repeated,
+// or a replay under fresh cursors). Two such pages are tolerated for
+// sparse legitimate paging; the third stops the leg capped instead of
+// hammering the provider until caller cancellation.
+const maxConsecutiveZeroAcceptedPages = 3
+
+// maxPagesPerLeg is the absolute per-leg page bound derived from the leg
+// cap. With the zero-progress rule above, a leg that has not stopped can
+// spend at most two zero-accepted pages before each accepted page, and
+// needs at most cap accepted pages (one accepted record each, the worst
+// legitimate case) to reach its cap: 3*cap pages. The threshold slack
+// keeps the bound from firing on the page that legitimately reaches the
+// cap or completes, so it is defense in depth against a cursor or
+// accounting bug rather than a limit legitimate paging can hit --
+// including sparse-filter adapters whose single Fetch scans many upstream
+// pages and may legitimately yield only one accepted record per engine
+// fetch: those need at most cap fetches, never more.
+func maxPagesPerLeg(legCap int) int {
+	if legCap < 1 {
+		legCap = 1
+	}
+	const maxInt = int(^uint(0) >> 1)
+	if legCap > (maxInt-maxConsecutiveZeroAcceptedPages)/3 {
+		return maxInt
+	}
+	return 3*legCap + maxConsecutiveZeroAcceptedPages
 }
 
 // maxRetryWait bounds a single wait between fetch attempts. A provider
