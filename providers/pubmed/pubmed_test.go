@@ -776,7 +776,8 @@ func TestTranslateSortNewestMostCitedAndRelevance(t *testing.T) {
 		t.Fatalf("most_cited note missing: %+v", translated.Notes)
 	}
 
-	// Relevance sends no sort parameter and is claimed in neither list.
+	// Relevance is sent explicitly: omitting sort returns a most-recent
+	// list on ESearch, not the relevance ranking.
 	translated, err = provider.Translate(discovery.Query{
 		Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
 		Sort:     "relevance",
@@ -784,11 +785,11 @@ func TestTranslateSortNewestMostCitedAndRelevance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if contains(translated.Applied, "sort") || contains(translated.Unapplied, "sort") {
-		t.Fatalf("relevance was claimed: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+	if !contains(translated.Applied, "sort") || contains(translated.Unapplied, "sort") {
+		t.Fatalf("relevance not applied: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
 	}
-	if _, sent := paramsOf(translated)["sort"]; sent {
-		t.Fatalf("relevance sent a sort parameter: %+v", translated.Params)
+	if paramsOf(translated)["sort"] != "relevance" {
+		t.Fatalf("relevance sort param = %+v", translated.Params)
 	}
 	if !hasNote(translated.Notes, "relevance") {
 		t.Fatalf("relevance note missing: %+v", translated.Notes)

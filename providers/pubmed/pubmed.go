@@ -194,13 +194,15 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 	}
 	// Sort: newest is ESearch's documented pub_date order (publication
 	// date descending); most_cited has no ESearch equivalent. Relevance
-	// sends no sort parameter (the provider default) and is deliberately
-	// reported in neither Applied nor Unapplied.
+	// must be sent explicitly: omitting the sort parameter returns a
+	// most-recent list, not the relevance ranking.
 	params := []discovery.Param{{Name: paramTerm, Value: text}}
 	switch strings.ToLower(strings.TrimSpace(query.Sort)) {
 	case "":
 	case "relevance":
-		translated.Notes = append(translated.Notes, "a relevance sort sends no ESearch sort parameter and uses PubMed's default ordering; sort is not reported as applied")
+		params = append(params, discovery.Param{Name: paramSort, Value: "relevance"})
+		translated.Applied = append(translated.Applied, "sort")
+		translated.Notes = append(translated.Notes, "results are sorted by ESearch relevance ranking (sort=relevance); omitting the parameter would return a most-recent list instead")
 	case "newest":
 		params = append(params, discovery.Param{Name: paramSort, Value: "pub_date"})
 		translated.Applied = append(translated.Applied, "sort")

@@ -94,8 +94,16 @@ type Query struct {
 	ToYear     *int      `json:"to_year,omitempty"`
 	Languages  []string  `json:"languages,omitempty"`
 	OpenAccess bool      `json:"open_access,omitempty"`
-	Types      []string  `json:"types,omitempty"`
-	Sort       string    `json:"sort,omitempty"`
+	// Types filters by publication type from the closed library vocabulary
+	// (article, book, dataset, dissertation, preprint, review). Multiple
+	// types are alternatives (OR): where a provider applies the dimension,
+	// a record matches any one of them.
+	Types []string `json:"types,omitempty"`
+	// Sort is a preset ordering: "" or "relevance" (provider default),
+	// "newest" (publication date descending) or "most_cited" (citation
+	// count descending). Orderings are not equivalent across providers;
+	// unsupported presets are reported Unapplied per leg.
+	Sort string `json:"sort,omitempty"`
 }
 
 // Boolean renders the query deterministically. Terms containing whitespace are
