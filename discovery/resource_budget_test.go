@@ -505,7 +505,7 @@ func TestRunTruncatesOversizedRecordFields(t *testing.T) {
 		Abstract:   strings.Repeat("b", maxRecordAbstractRunes+10),
 		Venue:      strings.Repeat("v", maxRecordVenueRunes+10),
 		Type:       strings.Repeat("t", maxRecordTypeRunes+10),
-		URL:        strings.Repeat("u", maxRecordURLRunes+10),
+		URL:        "https://example.test/" + strings.Repeat("u", maxRecordURLRunes),
 		DOI:        strings.Repeat("d", maxRecordDOIRunes+10),
 		Authors:    authors,
 	}

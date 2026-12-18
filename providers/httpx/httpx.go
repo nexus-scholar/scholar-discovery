@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,29 @@ import (
 )
 
 const maxBodyBytes = 8 << 20
+
+// NormalizeBaseURL prepares a provider BaseURL for use: it trims trailing
+// slashes (the behavior every adapter previously applied locally) and
+// upgrades a cleartext http URL to https, so credentials and query keys
+// sent to a built-in provider never travel in cleartext by misconfiguration.
+// Loopback hosts — localhost, 127.0.0.1 and ::1, which is what local test
+// servers use — keep their scheme. Values that do not parse, or whose
+// scheme is not http, are returned trimmed but otherwise unchanged; the
+// resulting request will fail at transport time rather than being silently
+// rewritten to a different endpoint.
+func NormalizeBaseURL(raw string) string {
+	trimmed := strings.TrimRight(raw, "/")
+	parsed, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(parsed.Scheme, "http") {
+		return trimmed
+	}
+	switch strings.ToLower(parsed.Hostname()) {
+	case "localhost", "127.0.0.1", "::1":
+		return trimmed
+	}
+	parsed.Scheme = "https"
+	return strings.TrimRight(parsed.String(), "/")
+}
 
 // errRedirectRefused marks a redirect refused by the credential policy in
 // redirectGuardClient. It carries no URL, host or credential material; Get

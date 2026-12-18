@@ -30,8 +30,11 @@ const Key = "openalex"
 const worksSelect = "id,doi,title,display_name,publication_year,authorships,abstract_inverted_index,primary_location,best_oa_location,type,open_access,referenced_works"
 
 type Config struct {
-	Enabled    bool
-	APIKey     func() string
+	Enabled bool
+	APIKey  func() string
+	// BaseURL is the API root. A trailing slash is removed and a cleartext
+	// http URL is upgraded to https except for loopback hosts (see
+	// httpx.NormalizeBaseURL).
 	BaseURL    string
 	HTTPClient *http.Client
 }
@@ -42,7 +45,7 @@ func New(config Config) *Provider {
 	if config.BaseURL == "" {
 		config.BaseURL = "https://api.openalex.org"
 	}
-	config.BaseURL = strings.TrimRight(config.BaseURL, "/")
+	config.BaseURL = httpx.NormalizeBaseURL(config.BaseURL)
 	if config.HTTPClient == nil {
 		config.HTTPClient = &http.Client{Timeout: 20 * time.Second}
 	}
@@ -187,7 +190,16 @@ func (p *Provider) resolveWork(ctx context.Context, id discovery.Identifier) (op
 	case doi != "":
 		path = "https://doi.org/" + escapeSegments(doi)
 	case id.ProviderID != "":
-		path = url.PathEscape(id.ProviderID)
+		// A lone "." or ".." identifier must not become a dot segment in
+		// the request path; PathEscape leaves both untouched.
+		switch id.ProviderID {
+		case ".":
+			path = "%2E"
+		case "..":
+			path = "%2E%2E"
+		default:
+			path = url.PathEscape(id.ProviderID)
+		}
 	default:
 		return openAlexWork{}, &discovery.ProviderError{Provider: Key, Code: discovery.CodeBadRequest, Message: "provide a DOI or OpenAlex identifier"}
 	}
@@ -300,8 +312,18 @@ func (p *Provider) key() string {
 
 func escapeSegments(value string) string {
 	segments := strings.Split(value, "/")
-	for index := range segments {
-		segments[index] = url.PathEscape(segments[index])
+	for index, segment := range segments {
+		// PathEscape leaves "." and ".." intact, which would let a
+		// crafted DOI walk the request path to a different endpoint on
+		// the same host; encode the raw dot segments explicitly.
+		switch segment {
+		case ".":
+			segments[index] = "%2E"
+		case "..":
+			segments[index] = "%2E%2E"
+		default:
+			segments[index] = url.PathEscape(segment)
+		}
 	}
 	return strings.Join(segments, "/")
 }

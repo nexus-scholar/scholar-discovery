@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -352,9 +353,10 @@ func (e *Engine) planLeg(provider Provider, key, purpose string, query Query, li
 		if leg.SkipReason == "" {
 			leg.SkipReason = "provider is not available"
 		}
+		leg.SkipReason = cleanMessage(leg.SkipReason)
 	case purpose != "" && !contains(descriptor.Purposes, purpose):
 		leg.Skipped = true
-		leg.SkipReason = "provider does not support " + purpose + " requests"
+		leg.SkipReason = cleanMessage("provider does not support " + purpose + " requests")
 	}
 	if leg.Skipped {
 		return leg
@@ -377,7 +379,7 @@ func (e *Engine) planLeg(provider Provider, key, purpose string, query Query, li
 	translated, err := provider.Translate(query)
 	if err != nil {
 		leg.Skipped = true
-		leg.SkipReason = err.Error()
+		leg.SkipReason = cleanMessage(err.Error())
 		return leg
 	}
 	leg.Translated = translated
@@ -386,7 +388,9 @@ func (e *Engine) planLeg(provider Provider, key, purpose string, query Query, li
 
 // Resolve performs an optional known-item lookup through one registered
 // provider. Adapters without identifier support are refused by capability
-// rather than silently returning an empty result.
+// rather than silently returning an empty result. The returned record
+// passes through the same acceptance hygiene as a search record (see
+// sanitizeRecordFields), including the Metadata bounds.
 //
 // Gating follows the identifier supplied: a DOI lookup requires
 // ResolveByDOI and a provider-ID lookup requires ResolveByID. When both
@@ -424,6 +428,7 @@ func (e *Engine) Resolve(ctx context.Context, providerKey string, id Identifier)
 	if record.Provider == "" {
 		record.Provider = providerKey
 	}
+	record = sanitizeRecordFields(record)
 	// Resolve returns a single record with no leg to note truncation on, so
 	// the retained-size caps apply silently here (see runLeg for the noted
 	// search path).
@@ -1023,6 +1028,10 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			}
 			record := pending[consumed]
 			consumed++
+			// Sanitize before the identifier checks so a ProviderID that
+			// is only controls/whitespace is dropped as identifier-less
+			// and dedupe keys on the stored identity.
+			record = sanitizeRecordFields(record)
 			if record.Provider == "" {
 				record.Provider = leg.Provider
 			}
@@ -1036,7 +1045,6 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 				continue
 			}
 			seenIDs[identity] = true
-			record.Metadata = sanitizeMetadata(record.Metadata)
 			if truncateRecordForSize(&record) {
 				result.Notes = appendNote(result.Notes, truncatedRecordNote)
 			}
@@ -1304,8 +1312,18 @@ func planDigest(plan Plan) string {
 	return digest(raw)
 }
 
+// maxNoteRunes bounds a single leg/citation note. Notes are cleaned like
+// error messages (whitespace collapsed, C0/DEL/bidi controls stripped) and
+// then truncated to this length. The note count is intentionally not capped
+// here: producers bound how many notes they generate, and a count cap belongs
+// with the run-size budgets rather than this content hygiene.
+const maxNoteRunes = 500
+
 func appendNote(notes []string, note string) []string {
-	note = strings.TrimSpace(note)
+	note = cleanRecordText(note)
+	if utf8.RuneCountInString(note) > maxNoteRunes {
+		note = strings.TrimSpace(string([]rune(note)[:maxNoteRunes]))
+	}
 	if note == "" {
 		return notes
 	}
@@ -1409,11 +1427,13 @@ type trimmedKey struct{ key, raw string }
 
 // metadataKeys returns the map keys trimmed, empties dropped, sorted by
 // trimmed key (raw key breaks ties between keys that trim to the same
-// string) so excess dropping in sanitizeMetadata is deterministic.
+// string) so excess dropping in sanitizeMetadata is deterministic. C0/DEL
+// and bidi controls are stripped from the trimmed key as well, so a key
+// that becomes empty that way is dropped.
 func metadataKeys[V any](values map[string]V) []trimmedKey {
 	keys := make([]trimmedKey, 0, len(values))
 	for raw := range values {
-		if key := strings.TrimSpace(raw); key != "" {
+		if key := stripControlAndBidiRunes(strings.TrimSpace(raw)); key != "" {
 			keys = append(keys, trimmedKey{key: key, raw: raw})
 		}
 	}
@@ -1424,6 +1444,24 @@ func metadataKeys[V any](values map[string]V) []trimmedKey {
 		return keys[i].raw < keys[j].raw
 	})
 	return keys
+}
+
+// SanitizeMetadata builds a NEW bounded copy of adapter-supplied metadata:
+// at most maxMetadataProviders providers and maxMetadataKeysPerProvider
+// fields per provider are kept (excess dropped deterministically by sorted
+// key), keys are trimmed, values have whitespace collapsed to single
+// spaces and C0/DEL/bidi controls stripped, and values are truncated to
+// maxMetadataValueRunes. Providers or fields that contribute nothing do
+// not consume the bounds. Sanitizing never fails, and an empty result is
+// nil so the omitempty JSON field disappears.
+//
+// The engine applies these bounds on record acceptance (search runs and
+// Resolve) through sanitizeRecordFields. Adapters and direct callers that
+// build records outside engine acceptance — notably CitationPage paths,
+// which no engine run executes — should pass Metadata through this
+// function themselves so the documented bounds hold on those paths too.
+func SanitizeMetadata(metadata map[string]map[string]string) map[string]map[string]string {
+	return sanitizeMetadata(metadata)
 }
 
 // sanitizeMetadata builds a NEW bounded copy of adapter-supplied metadata:
@@ -1453,7 +1491,7 @@ func sanitizeMetadata(metadata map[string]map[string]string) map[string]map[stri
 			if _, seen := inner[field.key]; seen {
 				continue
 			}
-			value := strings.Join(strings.Fields(metadata[provider.raw][field.raw]), " ")
+			value := cleanRecordText(metadata[provider.raw][field.raw])
 			if value == "" {
 				continue
 			}
@@ -1477,4 +1515,106 @@ func sanitizeMetadata(metadata map[string]map[string]string) map[string]map[stri
 
 func timestamp() string {
 	return time.Now().UTC().Format(time.RFC3339Nano)
+}
+
+// stripControlAndBidiRunes removes C0 controls (< 0x20), DEL (0x7f) and the
+// bidi override/isolate controls U+202A–U+202E and U+2066–U+2069 from s.
+// Other characters, including ordinary letters from every script, pass
+// through unchanged.
+func stripControlAndBidiRunes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// cleanRecordText collapses whitespace to single spaces (dropping leading
+// and trailing whitespace), then strips any remaining C0/DEL/bidi controls
+// and collapses again, since stripping a control that stood between
+// spaces would otherwise leave a double space.
+func cleanRecordText(s string) string {
+	collapsed := strings.Join(strings.Fields(s), " ")
+	return strings.Join(strings.Fields(stripControlAndBidiRunes(collapsed)), " ")
+}
+
+// sanitizeRecordFields applies content hygiene to one record being accepted
+// by the engine: Title, Abstract, Venue, Type, DOI and each Authors entry
+// have whitespace collapsed and C0/DEL/bidi controls stripped; URL goes
+// through the http/https scheme allowlist in sanitizeRecordURL; Metadata
+// is bounded by SanitizeMetadata. Length caps on the fields themselves are
+// a separate budget concern and are not applied here.
+//
+// ProviderID is treated more narrowly — trimmed and stripped of controls
+// only, with no other alteration (no case folding, no internal-whitespace
+// collapsing, no prefix handling). ProviderID is an opaque identity:
+// run-level deduplication keys on Provider + ":" + ProviderID, so any
+// stronger normalization could merge distinct provider identities or split
+// one identity across spellings, corrupting duplicate evidence. Trimming
+// and control stripping only remove characters that cannot be part of a
+// usable identity.
+func sanitizeRecordFields(record Record) Record {
+	record.Title = cleanRecordText(record.Title)
+	record.Abstract = cleanRecordText(record.Abstract)
+	record.Venue = cleanRecordText(record.Venue)
+	record.Type = cleanRecordText(record.Type)
+	record.DOI = cleanRecordText(record.DOI)
+	record.ProviderID = stripControlAndBidiRunes(strings.TrimSpace(record.ProviderID))
+	record.URL = sanitizeRecordURL(record.URL)
+	if record.Authors != nil {
+		authors := make([]string, 0, len(record.Authors))
+		for _, author := range record.Authors {
+			if cleaned := cleanRecordText(author); cleaned != "" {
+				authors = append(authors, cleaned)
+			}
+		}
+		record.Authors = authors
+	}
+	record.Metadata = SanitizeMetadata(record.Metadata)
+	return record
+}
+
+// sanitizeRecordURL cleans raw like the other record fields, then enforces
+// the http/https scheme allowlist: a non-empty URL whose parsed scheme is
+// not http or https (including a scheme-less value) is cleared to "" while
+// the record itself is kept, as is an unparseable value carrying a
+// scheme-like prefix (for example "javascript:..." with bytes url.Parse
+// rejects). An unparseable value with no scheme-like prefix is kept as
+// cleaned; it carries no scheme a consumer could act on.
+func sanitizeRecordURL(raw string) string {
+	cleaned := cleanRecordText(raw)
+	if cleaned == "" {
+		return ""
+	}
+	parsed, err := url.Parse(cleaned)
+	if err != nil {
+		if hasSchemeLikePrefix(cleaned) {
+			return ""
+		}
+		return cleaned
+	}
+	if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
+		return ""
+	}
+	return cleaned
+}
+
+// hasSchemeLikePrefix reports whether value begins with a URI scheme
+// (a letter followed by letters, digits, '+', '-' or '.') immediately
+// followed by ':'.
+func hasSchemeLikePrefix(value string) bool {
+	colon := strings.Index(value, ":")
+	if colon <= 0 {
+		return false
+	}
+	for i, r := range value[:colon] {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+		case i > 0 && (r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.'):
+		default:
+			return false
+		}
+	}
+	return true
 }

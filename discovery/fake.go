@@ -186,6 +186,7 @@ func (f *Fake) CitationPage(ctx context.Context, request CitationRequest, cursor
 		if record.ProviderID == "" {
 			record.ProviderID = "fake-" + strings.ToLower(TitleKey(record.Title))
 		}
+		record.Metadata = SanitizeMetadata(record.Metadata)
 		records[i] = record
 	}
 	page.Records = records
@@ -212,9 +213,11 @@ func (f *Fake) Resolve(_ context.Context, id Identifier) (Record, error) {
 	doi := NormalizeDOI(id.DOI)
 	for _, record := range f.Records {
 		if doi != "" && NormalizeDOI(record.DOI) == doi {
+			record.Metadata = SanitizeMetadata(record.Metadata)
 			return record, nil
 		}
 		if id.ProviderID != "" && record.ProviderID == id.ProviderID {
+			record.Metadata = SanitizeMetadata(record.Metadata)
 			return record, nil
 		}
 	}
