@@ -304,3 +304,29 @@ func TestRunOversizedChunkAppliesDropRulesToBufferedRecords(t *testing.T) {
 		t.Fatalf("leg status = %q, want complete", result.Legs[0].Status)
 	}
 }
+
+// Interaction of #28 buffering with #26 no-progress termination: a single
+// oversized batch whose first three serves accept nothing (all blank IDs)
+// must NOT trip the no-progress cap — progress is judged per fetched
+// batch, and this batch still yields records behind the dropped ones.
+func TestRunOversizedBatchSparseDropsDoNotTripNoProgress(t *testing.T) {
+	provider := newChunkProvider("sparse", 350, 350)
+	for i := range provider.corpus[:300] {
+		provider.corpus[i].ProviderID = ""
+	}
+	engine := testEngine(provider)
+	plan, err := engine.Plan(Request{Purpose: PurposeHarvest, Query: testQuery(), Limit: 100, PageSize: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := engine.Run(context.Background(), plan)
+	if len(result.Records) != 50 || result.Legs[0].Fetched != 50 {
+		t.Fatalf("accepted = %d (leg fetched %d), want 50: %+v", len(result.Records), result.Legs[0].Fetched, result.Legs[0].Notes)
+	}
+	if result.Legs[0].Status != LegComplete {
+		t.Fatalf("leg status = %q, want complete (per-batch progress accounting)", result.Legs[0].Status)
+	}
+	if got := provider.fetchCount(); got != 1 {
+		t.Fatalf("fetch calls = %d, want 1", got)
+	}
+}
