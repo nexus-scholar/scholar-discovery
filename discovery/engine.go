@@ -740,11 +740,12 @@ func (p Plan) ComputedDigest() string {
 
 func planDigest(plan Plan) string {
 	raw, err := json.Marshal(struct {
-		Purpose   string       `json:"purpose"`
-		Query     Query        `json:"query"`
-		QueryText string       `json:"query_text"`
-		Legs      []PlannedLeg `json:"legs"`
-	}{plan.Purpose, plan.Query, plan.QueryText, plan.Legs})
+		Purpose    string       `json:"purpose"`
+		Query      Query        `json:"query"`
+		QueryText  string       `json:"query_text"`
+		Legs       []PlannedLeg `json:"legs"`
+		TotalLimit int          `json:"total_limit"`
+	}{plan.Purpose, plan.Query, plan.QueryText, plan.Legs, plan.TotalLimit})
 	if err != nil {
 		return ""
 	}
