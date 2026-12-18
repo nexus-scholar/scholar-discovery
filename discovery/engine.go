@@ -393,6 +393,7 @@ func (e *Engine) planLeg(provider Provider, key, purpose string, query Query, li
 		return leg
 	}
 	leg.Translated = translated
+	leg.Translated.Notes = cleanNotes(translated.Notes)
 	return leg
 }
 
@@ -678,7 +679,14 @@ func (e *Engine) revalidatePlanForRun(plan Plan) (Plan, map[int]any) {
 	}
 	for index := range effective.Legs {
 		leg := &effective.Legs[index]
+		// Handcrafted/persisted plans may carry raw provider text in notes
+		// and skip reasons; clean both here so nothing uncleaned reaches
+		// the result (Plan-produced values are already clean — idempotent).
+		leg.Translated.Notes = cleanNotes(leg.Translated.Notes)
 		if leg.Skipped {
+			if strings.TrimSpace(leg.SkipReason) != "" {
+				leg.SkipReason = cleanMessage(leg.SkipReason)
+			}
 			continue
 		}
 		if index >= MaxProviders {
@@ -1360,6 +1368,18 @@ func planDigest(plan Plan) string {
 // with the run-size budgets rather than this content hygiene.
 const maxNoteRunes = 500
 
+// cleanNotes sanitizes a provider-supplied note list (Translate output,
+// handcrafted plan translations) with the same cleaning and cap as
+// engine-generated notes: blanks dropped, controls stripped, each note
+// truncated to maxNoteRunes, duplicates removed.
+func cleanNotes(notes []string) []string {
+	var cleaned []string
+	for _, note := range notes {
+		cleaned = appendNote(cleaned, note)
+	}
+	return cleaned
+}
+
 func appendNote(notes []string, note string) []string {
 	note = cleanRecordText(note)
 	if utf8.RuneCountInString(note) > maxNoteRunes {
@@ -1397,6 +1417,7 @@ const (
 	maxMetadataProviders       = 4
 	maxMetadataKeysPerProvider = 8
 	maxMetadataValueRunes      = 200
+	maxMetadataKeyRunes        = 100
 )
 
 // Retained-size caps enforced by truncateRecordForSize on acceptance. The
@@ -1474,7 +1495,7 @@ type trimmedKey struct{ key, raw string }
 func metadataKeys[V any](values map[string]V) []trimmedKey {
 	keys := make([]trimmedKey, 0, len(values))
 	for raw := range values {
-		if key := stripControlAndBidiRunes(strings.TrimSpace(raw)); key != "" {
+		if key := stripControlAndBidiRunes(strings.TrimSpace(raw)); key != "" && utf8.RuneCountInString(key) <= maxMetadataKeyRunes {
 			keys = append(keys, trimmedKey{key: key, raw: raw})
 		}
 	}
@@ -1596,6 +1617,7 @@ func cleanRecordText(s string) string {
 // and control stripping only remove characters that cannot be part of a
 // usable identity.
 func sanitizeRecordFields(record Record) Record {
+	record.Provider = stripControlAndBidiRunes(strings.TrimSpace(record.Provider))
 	record.Title = cleanRecordText(record.Title)
 	record.Abstract = cleanRecordText(record.Abstract)
 	record.Venue = cleanRecordText(record.Venue)
@@ -1626,6 +1648,13 @@ func sanitizeRecordFields(record Record) Record {
 func sanitizeRecordURL(raw string) string {
 	cleaned := cleanRecordText(raw)
 	if cleaned == "" {
+		return ""
+	}
+	// Whitespace inside the scheme region (e.g. "java\tscript:") collapses
+	// to a space above and would otherwise survive as an inert-looking
+	// string that whitespace-stripping downstream consumers could revive
+	// into a scheme. Clear it outright.
+	if colon := strings.Index(cleaned, ":"); colon > 0 && strings.ContainsAny(cleaned[:colon], " \t\r\n\v\f") {
 		return ""
 	}
 	parsed, err := url.Parse(cleaned)

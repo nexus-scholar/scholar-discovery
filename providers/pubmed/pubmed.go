@@ -624,7 +624,7 @@ func flatten(kind string, entries map[string]json.RawMessage) []string {
 		}
 		// The map key is provider-controlled text persisted into notes,
 		// so it is collapsed and shortened like the values.
-		out = append(out, "PubMed "+kind+" "+shorten(collapse(key), 160)+": "+shorten(strings.Join(values, "; "), 160))
+		out = append(out, "PubMed "+kind+" "+shorten(collapse(key), 160)+": "+shorten(collapse(strings.Join(values, "; ")), 160))
 		if len(out) == 5 {
 			break
 		}
