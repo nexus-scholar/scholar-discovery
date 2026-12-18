@@ -510,3 +510,44 @@ func TestRegistryHardeningDescribeRunsOutsideLock(t *testing.T) {
 		t.Fatal("DefaultKeys deadlocked: Describe ran under the registry lock")
 	}
 }
+
+// describePanicProvider panics in Describe, exercising revalidation's
+// panic path: the leg must fail without launching, but its Cap/PageSize in
+// the effective plan must still be clamped with the default bounds. (#45)
+type describePanicProvider struct{}
+
+func (describePanicProvider) Describe() Descriptor { panic("describe boom") }
+func (describePanicProvider) Translate(Query) (TranslatedQuery, error) {
+	return TranslatedQuery{}, nil
+}
+func (describePanicProvider) Fetch(context.Context, TranslatedQuery, Cursor, int) (Batch, error) {
+	return Batch{}, nil
+}
+
+func TestRunClampsLegWhoseDescribePanics(t *testing.T) {
+	// Register() keys providers by Describe(), which panics here, so seed
+	// the registry white-box (same-package test).
+	registry := &Registry{
+		providers: map[string]Provider{"panicdesc": describePanicProvider{}},
+		order:     []string{"panicdesc"},
+	}
+	engine := NewEngine(registry)
+	plan := Plan{Legs: []PlannedLeg{{
+		Provider: "panicdesc", Cap: 999_999_999, CapSource: "request", PageSize: 0,
+		Translated: TranslatedQuery{Provider: "panicdesc"},
+	}}}
+	result := engine.Run(context.Background(), plan)
+	if len(result.Legs) != 1 {
+		t.Fatalf("legs = %+v, want 1", result.Legs)
+	}
+	effective := result.Plan.Legs[0]
+	if effective.Cap != GlobalCeiling {
+		t.Fatalf("clamped Cap = %d, want engine ceiling %d (Describe panic must not skip clamping)", effective.Cap, GlobalCeiling)
+	}
+	if effective.PageSize != DefaultPageSize {
+		t.Fatalf("clamped PageSize = %d, want default %d", effective.PageSize, DefaultPageSize)
+	}
+	if result.Legs[0].Status == LegComplete {
+		t.Fatalf("panic-describe leg completed; want failed/skipped: %+v", result.Legs[0])
+	}
+}

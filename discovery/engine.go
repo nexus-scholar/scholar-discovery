@@ -38,6 +38,10 @@ type PlannedLeg struct {
 	Translated TranslatedQuery `json:"translated"`
 }
 
+// Plan is the persisted, replayable form of a Request. JSON null-vs-empty:
+// Plan() always emits non-null Legs/Warnings slices, but a hand-built or
+// error-returned Plan may carry nulls — consumers must treat null as empty
+// for Legs, Warnings, Translated.Params/Applied, and Record.Authors.
 type Plan struct {
 	Purpose   string       `json:"purpose"`
 	Query     Query        `json:"query"`
@@ -48,7 +52,8 @@ type Plan struct {
 	// TotalLimit is the validated per-run record cap from the request
 	// (zero means no run cap). Stored so a persisted plan carries its budget.
 	TotalLimit int `json:"total_limit"`
-	// SchemaVersion versions the persisted plan shape. Plan stamps it 1.
+	// SchemaVersion versions the persisted plan shape. Plan stamps it 1;
+	// versions above 1 are refused at Run entry (legs skipped, no fetch).
 	// A legacy persisted plan written before this field existed decodes
 	// with 0 (the absent field), still unmarshals and still runs (Run
 	// revalidates regardless of digest), but see ComputedDigest: a
@@ -167,6 +172,9 @@ func (e *Engine) runtimeBound(ctx context.Context) time.Duration {
 // distinguishable via context.Cause from caller cancellation/deadlines,
 // which propagate as their own cause.
 func (e *Engine) runtimeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	derived, cancel := context.WithCancelCause(ctx)
 	bound := e.runtimeBound(ctx)
 	if bound <= 0 {
@@ -393,6 +401,7 @@ func (e *Engine) planLeg(provider Provider, key, purpose string, query Query, li
 		return leg
 	}
 	leg.Translated = translated
+	leg.Translated.Notes = cleanNotes(translated.Notes)
 	return leg
 }
 
@@ -551,6 +560,9 @@ type Progress struct {
 // budget reservation, so cancellation also wins over a budget-exhaustion
 // stop when both would fire. A nil callback behaves exactly like Run.
 func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(Progress)) Result {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	plan, validationPanics := e.revalidatePlanForRun(plan)
 	callerCtx := ctx
 	ctx, cancelRun := e.runtimeContext(ctx)
@@ -629,7 +641,11 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 			select {
 			case slots <- struct{}{}:
 			case <-ctx.Done():
-				result.Legs[index] = cancelledLegResult(leg, ctx.Err())
+				if engineBoundExceeded(ctx) {
+					result.Legs[index] = engineBoundLegResult(leg)
+				} else {
+					result.Legs[index] = cancelledLegResult(leg, ctx.Err())
+				}
 				return
 			}
 			defer func() { <-slots }()
@@ -662,6 +678,17 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 func (e *Engine) revalidatePlanForRun(plan Plan) (Plan, map[int]any) {
 	effective := plan
 	effective.Legs = append([]PlannedLeg(nil), plan.Legs...)
+	if effective.SchemaVersion > 1 {
+		// A future persisted shape must not silently execute under this
+		// version's semantics: skip every runnable leg (legacy 0 and
+		// current 1 run normally). The loop below cleans the reasons.
+		for index := range effective.Legs {
+			if !effective.Legs[index].Skipped {
+				effective.Legs[index].Skipped = true
+				effective.Legs[index].SkipReason = fmt.Sprintf("unsupported plan schema_version %d; re-plan with this version", effective.SchemaVersion)
+			}
+		}
+	}
 	if effective.TotalLimit < 0 {
 		effective.TotalLimit = 0
 	} else if effective.TotalLimit > 1_000_000 {
@@ -674,7 +701,14 @@ func (e *Engine) revalidatePlanForRun(plan Plan) (Plan, map[int]any) {
 	}
 	for index := range effective.Legs {
 		leg := &effective.Legs[index]
+		// Handcrafted/persisted plans may carry raw provider text in notes
+		// and skip reasons; clean both here so nothing uncleaned reaches
+		// the result (Plan-produced values are already clean — idempotent).
+		leg.Translated.Notes = cleanNotes(leg.Translated.Notes)
 		if leg.Skipped {
+			if strings.TrimSpace(leg.SkipReason) != "" {
+				leg.SkipReason = cleanMessage(leg.SkipReason)
+			}
 			continue
 		}
 		if index >= MaxProviders {
@@ -691,14 +725,17 @@ func (e *Engine) revalidatePlanForRun(plan Plan) (Plan, map[int]any) {
 		if provider, ok := e.lookupProvider(leg.Provider); ok {
 			descriptor, recovered := describeRecovered(provider)
 			if recovered != nil {
+				// Fall through with the default legitMax/maxPageSize so the
+				// effective plan still carries clamped values; the leg
+				// itself fails from the panics map without launching.
 				panics[index] = recovered
-				continue
-			}
-			if max := descriptor.Capabilities.MaxPageSize; max > 0 {
-				maxPageSize = max
-			}
-			if max := descriptor.Capabilities.MaxRecords; max > 0 && max < legitMax {
-				legitMax, legitSource = max, CapSourceProviderCeiling
+			} else {
+				if max := descriptor.Capabilities.MaxPageSize; max > 0 {
+					maxPageSize = max
+				}
+				if max := descriptor.Capabilities.MaxRecords; max > 0 && max < legitMax {
+					legitMax, legitSource = max, CapSourceProviderCeiling
+				}
 			}
 		}
 		if leg.Cap <= 0 {
@@ -750,6 +787,19 @@ func panickedLegResult(leg PlannedLeg, recovered any) LegResult {
 		Provider: leg.Provider, Status: LegFailed, Cap: leg.Cap, CapSource: leg.CapSource, PageSize: leg.PageSize,
 		Translated: leg.Translated, Notes: append([]string(nil), leg.Translated.Notes...),
 		Error: panicProviderError(leg.Provider, recovered), StartedAt: now, FinishedAt: now,
+	}
+}
+
+// engineBoundLegResult is the leg outcome when the engine runtime bound
+// (not the caller) ended a wait: capped with the bound note, no error.
+func engineBoundLegResult(leg PlannedLeg) LegResult {
+	now := timestamp()
+	notes := append([]string(nil), leg.Translated.Notes...)
+	notes = appendNote(notes, engineRuntimeBoundNote)
+	return LegResult{
+		Provider: leg.Provider, Status: LegCapped, Cap: leg.Cap, CapSource: leg.CapSource, PageSize: leg.PageSize,
+		Translated: leg.Translated, Notes: notes,
+		StartedAt: now, FinishedAt: now,
 	}
 }
 
@@ -854,7 +904,10 @@ func (b *runBudget) reserve(ctx context.Context, want int) int {
 			return want
 		}
 		if b.committed >= b.total {
-			b.stoppedByCap = true
+			// Deliberately do not latch stoppedByCap here: the caller may
+			// still classify this stop as caller/engine ctx ending (which
+			// wins), and BudgetExhausted must only reflect a leg actually
+			// stopped by the spent cap (see markStoppedByCap).
 			b.mu.Unlock()
 			return 0
 		}
@@ -866,6 +919,15 @@ func (b *runBudget) reserve(ctx context.Context, want int) int {
 			return 0
 		}
 	}
+}
+
+// markStoppedByCap records that a leg stopped because the run cap was
+// already fully committed. Called by runLeg only on the live-ctx reserve
+// path, so ctx-ended legs never flip BudgetExhausted.
+func (b *runBudget) markStoppedByCap() {
+	b.mu.Lock()
+	b.stoppedByCap = true
+	b.mu.Unlock()
 }
 
 // settle closes out one reservation: reserved slots are split into the
@@ -892,6 +954,19 @@ func (b *runBudget) isExhausted() bool {
 	return b.total > 0 && b.committed >= b.total && b.stoppedByCap
 }
 
+// cursorKey is the bounded identity stored in a leg's seen-cursor set: a
+// digest of the token (whose length is provider-controlled and could be
+// megabytes) plus the offset, so retention per seen cursor is O(1) bytes
+// regardless of token size.
+type cursorKey struct {
+	hash   string
+	offset int
+}
+
+func cursorKeyOf(cursor Cursor) cursorKey {
+	return cursorKey{hash: digest([]byte(cursor.Token)), offset: cursor.Offset}
+}
+
 func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, report func(Progress), budget *runBudget) (result LegResult) {
 	result = LegResult{
 		Provider: leg.Provider, Cap: leg.Cap, CapSource: leg.CapSource, PageSize: leg.PageSize,
@@ -905,7 +980,7 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 	// every Next accepted for the following request is added below, so a
 	// later Next matching any of them is a paging cycle (A->B->A), not
 	// just an immediate repeat.
-	seenCursors := map[Cursor]bool{cursor: true}
+	seenCursors := map[cursorKey]bool{cursorKeyOf(cursor): true}
 	zeroAcceptedPages := 0
 	pages := 0
 	var total *int
@@ -988,6 +1063,7 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 					result.Error = AsProviderError(leg.Provider, ctx.Err())
 				default:
 					// Zero with a live ctx means the cap is truly spent.
+					budget.markStoppedByCap()
 					result.Notes = appendNote(result.Notes, "run record budget exhausted; leg stopped")
 					result.Status = LegCapped
 				}
@@ -1050,15 +1126,18 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 				result.Notes = appendNote(result.Notes, "dropped a record without a stable provider identifier")
 				continue
 			}
+			// Truncate before dedupe so identity is computed on the stored
+			// (truncated) ProviderID: two IDs differing only beyond the cap
+			// correctly collapse to one retained record.
+			if truncateRecordForSize(&record) {
+				result.Notes = appendNote(result.Notes, truncatedRecordNote)
+			}
 			identity := record.Provider + ":" + record.ProviderID
 			if seenIDs[identity] {
 				result.Notes = appendNote(result.Notes, "dropped a provider record repeated across pages")
 				continue
 			}
 			seenIDs[identity] = true
-			if truncateRecordForSize(&record) {
-				result.Notes = appendNote(result.Notes, truncatedRecordNote)
-			}
 			result.records = append(result.records, record)
 			fetched++
 		}
@@ -1078,13 +1157,18 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 		// is cancelled with its records retained, even when this serve
 		// would otherwise have completed or capped it; the loop-top ctx
 		// check likewise precedes budget reservation, so cancellation
-		// wins over a budget-exhaustion stop when both would fire. The
-		// exception is engine runtime-bound expiry: that is not a caller
-		// cancellation, so those legs fall through to the capped
-		// classifications (or the loop-top runtime-bound stop) instead.
-		if ctx.Err() != nil && !engineBoundExceeded(ctx) {
-			result.Status = LegCancelled
-			result.Error = AsProviderError(leg.Provider, ctx.Err())
+		// wins over a budget-exhaustion stop when both would fire. Engine
+		// runtime-bound expiry is distinguished from caller cancellation:
+		// it ends the leg capped with the bound note (records retained),
+		// never as a cancellation and never as a natural completion.
+		if ctx.Err() != nil {
+			if engineBoundExceeded(ctx) {
+				result.Notes = appendNote(result.Notes, engineRuntimeBoundNote)
+				result.Status = LegCapped
+			} else {
+				result.Status = LegCancelled
+				result.Error = AsProviderError(leg.Provider, ctx.Err())
+			}
 			break
 		}
 		if len(pending) > 0 {
@@ -1122,7 +1206,7 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			result.Status = LegCapped
 			break
 		}
-		if seenCursors[batch.Next] {
+		if seenCursors[cursorKeyOf(batch.Next)] {
 			result.Notes = appendNote(result.Notes, "provider returned a cursor already seen in this leg; paging stopped before coverage was exhausted")
 			result.Status = LegCapped
 			break
@@ -1132,7 +1216,7 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			result.Status = LegCapped
 			break
 		}
-		seenCursors[batch.Next] = true
+		seenCursors[cursorKeyOf(batch.Next)] = true
 		cursor = batch.Next
 		if fetched >= leg.Cap {
 			result.Status = LegCapped
@@ -1338,6 +1422,18 @@ func planDigest(plan Plan) string {
 // with the run-size budgets rather than this content hygiene.
 const maxNoteRunes = 500
 
+// cleanNotes sanitizes a provider-supplied note list (Translate output,
+// handcrafted plan translations) with the same cleaning and cap as
+// engine-generated notes: blanks dropped, controls stripped, each note
+// truncated to maxNoteRunes, duplicates removed.
+func cleanNotes(notes []string) []string {
+	var cleaned []string
+	for _, note := range notes {
+		cleaned = appendNote(cleaned, note)
+	}
+	return cleaned
+}
+
 func appendNote(notes []string, note string) []string {
 	note = cleanRecordText(note)
 	if utf8.RuneCountInString(note) > maxNoteRunes {
@@ -1375,6 +1471,7 @@ const (
 	maxMetadataProviders       = 4
 	maxMetadataKeysPerProvider = 8
 	maxMetadataValueRunes      = 200
+	maxMetadataKeyRunes        = 100
 )
 
 // Retained-size caps enforced by truncateRecordForSize on acceptance. The
@@ -1452,7 +1549,7 @@ type trimmedKey struct{ key, raw string }
 func metadataKeys[V any](values map[string]V) []trimmedKey {
 	keys := make([]trimmedKey, 0, len(values))
 	for raw := range values {
-		if key := stripControlAndBidiRunes(strings.TrimSpace(raw)); key != "" {
+		if key := stripControlAndBidiRunes(strings.TrimSpace(raw)); key != "" && utf8.RuneCountInString(key) <= maxMetadataKeyRunes {
 			keys = append(keys, trimmedKey{key: key, raw: raw})
 		}
 	}
@@ -1574,6 +1671,7 @@ func cleanRecordText(s string) string {
 // and control stripping only remove characters that cannot be part of a
 // usable identity.
 func sanitizeRecordFields(record Record) Record {
+	record.Provider = stripControlAndBidiRunes(strings.TrimSpace(record.Provider))
 	record.Title = cleanRecordText(record.Title)
 	record.Abstract = cleanRecordText(record.Abstract)
 	record.Venue = cleanRecordText(record.Venue)
@@ -1604,6 +1702,13 @@ func sanitizeRecordFields(record Record) Record {
 func sanitizeRecordURL(raw string) string {
 	cleaned := cleanRecordText(raw)
 	if cleaned == "" {
+		return ""
+	}
+	// Whitespace inside the scheme region (e.g. "java\tscript:") collapses
+	// to a space above and would otherwise survive as an inert-looking
+	// string that whitespace-stripping downstream consumers could revive
+	// into a scheme. Clear it outright.
+	if colon := strings.Index(cleaned, ":"); colon > 0 && strings.ContainsAny(cleaned[:colon], " \t\r\n\v\f") {
 		return ""
 	}
 	parsed, err := url.Parse(cleaned)

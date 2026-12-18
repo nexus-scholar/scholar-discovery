@@ -53,6 +53,23 @@ func TestRunLegStopsOnCursorCycleABToA(t *testing.T) {
 	}
 }
 
+func TestRunLegStopsOnCursorCycleWithLongTokens(t *testing.T) {
+	longA := strings.Repeat("a", 5000)
+	longB := strings.Repeat("b", 5000)
+	provider := testProvider("open", Capabilities{MaxPageSize: 10, MaxRecords: 100},
+		Batch{Records: []Record{{ProviderID: "1", Title: "One"}}, HasMore: true, Next: Cursor{Token: longA}},
+		Batch{Records: []Record{{ProviderID: "2", Title: "Two"}}, HasMore: true, Next: Cursor{Token: longB}},
+		Batch{Records: []Record{{ProviderID: "3", Title: "Three"}}, HasMore: true, Next: Cursor{Token: longA}},
+	)
+	result := runNoProgressScript(t, provider, 10, 10, 0)
+	if result.Legs[0].Status != LegCapped || !noProgressNoteContains(result, "cursor already seen in this leg") {
+		t.Fatalf("long-token cycle not detected: %+v", result.Legs[0])
+	}
+	if cursorKeyOf(Cursor{Token: longA}) == cursorKeyOf(Cursor{Token: longB}) {
+		t.Fatal("distinct long tokens hashed to the same cursor key")
+	}
+}
+
 func TestRunLegStopsOnDistinctCursorsReplayingRecords(t *testing.T) {
 	batches := make([]Batch, 6)
 	for i := range batches {

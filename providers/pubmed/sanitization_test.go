@@ -33,6 +33,19 @@ func TestFlattenShortensAndCleansMapKey(t *testing.T) {
 	}
 }
 
+func TestFlattenCleansWarningValues(t *testing.T) {
+	out := flatten("error", map[string]json.RawMessage{"limit": json.RawMessage(`["val\u0000ue\u202E here"]`)})
+	if len(out) != 1 {
+		t.Fatalf("flatten = %+v", out)
+	}
+	if strings.ContainsAny(out[0], "\x00\u202E") {
+		t.Fatalf("warning value controls survived: %q", out[0])
+	}
+	if !strings.Contains(out[0], "value here") {
+		t.Fatalf("warning = %q, want cleaned value", out[0])
+	}
+}
+
 func TestNewNormalizesBaseURL(t *testing.T) {
 	if got := New(Config{Enabled: true, BaseURL: "http://api.example.org///"}).config.BaseURL; got != "https://api.example.org" {
 		t.Fatalf("http BaseURL = %q, want upgraded to https", got)

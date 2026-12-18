@@ -59,9 +59,14 @@ const (
 	CodeProvider        = "provider_error"
 )
 
-// Sort presets for Query.Sort. SortDefault is the empty unset value: it
-// names the default (provider relevance) ordering explicitly so callers
-// need not spell the zero value as a bare "" literal.
+// Sort presets for Query.Sort. SortDefault ("") and SortRelevance ("relevance")
+// are NOT aliases: SortDefault sends no sort parameter and is reported in
+// neither Applied nor Unapplied (the provider's own default ordering), while
+// SortRelevance requests the relevance ranking explicitly — Applied where a
+// provider sends an explicit relevance sort, Unapplied where it cannot
+// (Semantic Scholar bulk), and neutral where the documented default already
+// is relevance (arXiv, bioRxiv, Fake). Strict mode treats both as
+// non-requested. Orderings are also not equivalent across providers.
 const (
 	SortDefault   = ""
 	SortRelevance = "relevance"
@@ -159,10 +164,12 @@ type Query struct {
 	// types are alternatives (OR): where a provider applies the dimension,
 	// a record matches any one of them.
 	Types []string `json:"types,omitempty"`
-	// Sort is a preset ordering: "" or "relevance" (provider default),
-	// "newest" (publication date descending) or "most_cited" (citation
-	// count descending). Orderings are not equivalent across providers;
-	// unsupported presets are reported Unapplied per leg.
+	// Sort is a preset ordering: SortDefault "" (provider default order,
+	// nothing sent or reported), SortRelevance (explicit relevance ranking
+	// where supported), SortNewest (publication date descending) or
+	// SortMostCited (citation count descending). "" and "relevance" are
+	// not aliases — see the Sort constants. Orderings are not equivalent
+	// across providers; unsupported presets are reported Unapplied per leg.
 	Sort string `json:"sort,omitempty"`
 }
 

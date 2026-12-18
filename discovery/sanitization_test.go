@@ -288,3 +288,102 @@ func TestAppendNoteCleansAndCapsLength(t *testing.T) {
 		t.Fatalf("control-only note appended: %+v", got)
 	}
 }
+
+// dirtyNotesProvider returns control-laden, overlong Translate notes.
+type dirtyNotesProvider struct{ descriptor Descriptor }
+
+func (p *dirtyNotesProvider) Describe() Descriptor { return p.descriptor }
+func (p *dirtyNotesProvider) Translate(query Query) (TranslatedQuery, error) {
+	return TranslatedQuery{
+		Provider: p.descriptor.Key, Query: query.Boolean(),
+		Notes: []string{"bad\x00note\u202E " + strings.Repeat("x", 600), "   ", "ok note"},
+	}, nil
+}
+func (p *dirtyNotesProvider) Fetch(context.Context, TranslatedQuery, Cursor, int) (Batch, error) {
+	return Batch{Records: []Record{{ProviderID: "d1", Title: "Dirty"}}, Total: intPointer(1)}, nil
+}
+
+func TestPlanCleansTranslatedNotes(t *testing.T) {
+	provider := &dirtyNotesProvider{descriptor: Descriptor{
+		Key: "dirty", Label: "dirty", Version: "test-v1", Available: true,
+		Purposes: []string{PurposeHarvest}, Credential: "not_required",
+		Capabilities: Capabilities{MaxPageSize: 100, MaxRecords: 100},
+	}}
+	engine := testEngine(provider)
+	plan, err := engine.Plan(Request{Purpose: PurposeHarvest, Providers: []string{"dirty"}, Query: testQuery(), Limit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notes := plan.Legs[0].Translated.Notes
+	if len(notes) == 0 {
+		t.Fatal("expected cleaned notes to survive")
+	}
+	for _, note := range notes {
+		assertNoControls(t, "translated note", note)
+		if utf8.RuneCountInString(note) > maxNoteRunes {
+			t.Fatalf("translated note not capped: %d runes", utf8.RuneCountInString(note))
+		}
+	}
+	found := false
+	for _, note := range notes {
+		if note == "ok note" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("clean note lost in %+v", notes)
+	}
+	result := engine.Run(context.Background(), plan)
+	for _, note := range result.Legs[0].Notes {
+		assertNoControls(t, "leg note", note)
+	}
+}
+
+func TestRunCleansHandcraftedSkipReason(t *testing.T) {
+	provider := testProvider("open", Capabilities{MaxPageSize: 100, MaxRecords: 100},
+		Batch{Records: []Record{{ProviderID: "x1", Title: "X"}}, Total: intPointer(1)})
+	engine := testEngine(provider)
+	plan := Plan{Legs: []PlannedLeg{{
+		Provider: "open", Cap: 5, CapSource: "request", PageSize: 10,
+		Skipped: true, SkipReason: "tampered\x00reason\u202E " + strings.Repeat("s", 600),
+		Translated: TranslatedQuery{Provider: "open", Notes: []string{"raw\x01note" + strings.Repeat("n", 600)}},
+	}}}
+	result := engine.Run(context.Background(), plan)
+	for _, note := range result.Legs[0].Notes {
+		assertNoControls(t, "handcrafted leg note", note)
+		if utf8.RuneCountInString(note) > maxNoteRunes {
+			t.Fatalf("handcrafted note not capped: %d runes", utf8.RuneCountInString(note))
+		}
+	}
+	joined := strings.Join(result.Legs[0].Notes, " ")
+	if !strings.Contains(joined, "tamperedreason") {
+		t.Fatalf("cleaned skip reason lost: %+v", result.Legs[0].Notes)
+	}
+}
+
+func TestSanitizeMetadataCapsKeyLength(t *testing.T) {
+	longKey := strings.Repeat("k", maxMetadataKeyRunes+50)
+	cleaned := sanitizeMetadata(map[string]map[string]string{
+		"prov": {longKey: "dropped", "ok": "kept"},
+	})
+	if _, present := cleaned["prov"][longKey]; present {
+		t.Fatalf("oversized metadata key retained: %+v", cleaned)
+	}
+	if cleaned["prov"]["ok"] != "kept" {
+		t.Fatalf("short key lost: %+v", cleaned)
+	}
+}
+
+func TestSanitizeRecordFieldsCleansProviderAndWhitespaceSchemeURL(t *testing.T) {
+	record := sanitizeRecordFields(Record{
+		Provider:   "evil\x00prov\u202E",
+		ProviderID: "w1",
+		URL:        "java\tscript:alert(1)",
+	})
+	if record.Provider != "evilprov" {
+		t.Fatalf("Provider = %q, want cleaned %q", record.Provider, "evilprov")
+	}
+	if record.URL != "" {
+		t.Fatalf("URL = %q, want cleared whitespace-scheme URL", record.URL)
+	}
+}

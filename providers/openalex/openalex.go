@@ -337,6 +337,16 @@ func escapeSegments(value string) string {
 // claimed position alone.
 const maxAbstractWordSpan = 10_000
 
+// Bounds on the rebuild itself (issue #40): the joined output is estimated
+// before allocating it, so one long word repeated at many positions cannot
+// amplify a small payload into a huge Join. Legitimate abstracts are a few
+// hundred words and a few KB; 1 MiB of joined output and 250k positions are
+// generous headroom that still drops pathological indexes to "".
+const (
+	maxAbstractPositions = 250_000
+	maxAbstractJoinBytes = 1 << 20
+)
+
 // rebuildAbstract reconstructs an abstract from an OpenAlex inverted
 // index without ever allocating in proportion to a claimed position:
 // positions are held sparsely (position -> word) and joined in order.
@@ -363,7 +373,7 @@ func rebuildAbstract(index map[string][]int) string {
 			}
 		}
 	}
-	if total == 0 {
+	if total == 0 || total > maxAbstractPositions {
 		return ""
 	}
 	// Reject highest > max(maxAbstractWordSpan, 4*total). The 4*total
@@ -387,8 +397,17 @@ func rebuildAbstract(index map[string][]int) string {
 	}
 	sort.Ints(ordered)
 	words := make([]string, len(ordered))
+	joinedBytes := 0
 	for i, position := range ordered {
-		words[i] = byPosition[position]
+		word := byPosition[position]
+		// Estimate the Join output before allocating it: a single long
+		// word repeated at many positions must not amplify into an
+		// unbounded allocation. Spaces add at most one byte per word.
+		if joinedBytes > maxAbstractJoinBytes-len(word) {
+			return ""
+		}
+		joinedBytes += len(word) + 1
+		words[i] = word
 	}
 	return strings.Join(words, " ")
 }

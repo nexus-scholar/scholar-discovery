@@ -65,6 +65,13 @@ func reservationHorizon(interval time.Duration) time.Duration {
 // reservation horizon forward. An already-cancelled context reserves no slot
 // at all. A wait whose delay would exceed the reservation horizon fails fast
 // with errReservationHorizon and reserves nothing.
+//
+// Known limitation: cancelling a non-tail slot leaves a one-interval hole
+// (callers who reserved after it already computed their delays from the
+// un-reclaimed horizon). Rapid cancel churn can therefore advance the
+// horizon by roughly one interval per cancelled pair until the horizon cap
+// fails fast; spacing is never violated, and the horizon self-heals as
+// wall-clock time passes.
 func (l *Limiter) Wait(ctx context.Context) error {
 	if l == nil || l.interval <= 0 {
 		return nil

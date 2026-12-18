@@ -297,9 +297,15 @@ func TestRunBudgetReserveWaitsAndSettlesExactly(t *testing.T) {
 		t.Fatal("exhausted latched by natural saturation with no leg stopped by the cap")
 	}
 	// Now a leg still wanting records is turned away: that is exhaustion.
+	// reserve alone no longer latches it (ctx-ended classifications must
+	// not flip the flag) — runLeg's cap-stop classification marks it.
 	if got := budget.reserve(ctx, 1); got != 0 {
 		t.Fatalf("reserve past the spent cap = %d, want 0", got)
 	}
+	if budget.isExhausted() {
+		t.Fatal("exhausted latched by reserve alone, before cap-stop classification")
+	}
+	budget.markStoppedByCap()
 	if !budget.isExhausted() {
 		t.Fatal("exhausted = false after a leg was stopped by the spent cap")
 	}
@@ -591,5 +597,167 @@ func TestResolveTruncatesOversizedRecordFields(t *testing.T) {
 	}
 	if got := utf8.RuneCountInString(resolved.Abstract); got != maxRecordAbstractRunes {
 		t.Fatalf("resolved abstract runes = %d, want %d", got, maxRecordAbstractRunes)
+	}
+}
+
+// ProviderIDs differing only beyond the truncation cap collapse to one
+// retained record: dedupe keys on the stored (truncated) identity. (#45)
+func TestRunDedupesProviderIDsAfterTruncation(t *testing.T) {
+	prefix := strings.Repeat("a", maxRecordProviderIDRunes)
+	provider := testProvider("open", Capabilities{MaxPageSize: 100, MaxRecords: 100},
+		Batch{Records: []Record{
+			{ProviderID: prefix + "-1", Title: "One"},
+			{ProviderID: prefix + "-2", Title: "Two"},
+			{ProviderID: prefix + "-1", Title: "One again"},
+		}, Total: intPointer(3)})
+	engine := testEngine(provider)
+	plan, err := engine.Plan(Request{Purpose: PurposeHarvest, Query: testQuery(), Limit: 10, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := engine.Run(context.Background(), plan)
+	if len(result.Records) != 1 {
+		t.Fatalf("accepted = %d, want 1 (post-truncation duplicates dropped): %+v", len(result.Records), result.Records)
+	}
+	if got := utf8.RuneCountInString(result.Records[0].ProviderID); got != maxRecordProviderIDRunes {
+		t.Fatalf("retained ProviderID runes = %d, want %d", got, maxRecordProviderIDRunes)
+	}
+}
+
+// reserve() alone must never latch exhaustion: only the runLeg cap-stop
+// classification marks it (ctx-ended legs must not flip the flag). (#45)
+func TestRunBudgetExhaustedOnlyWhenMarked(t *testing.T) {
+	budget := newRunBudget(2)
+	reserved := budget.reserve(context.Background(), 2)
+	if reserved != 2 {
+		t.Fatalf("reserve = %d, want 2", reserved)
+	}
+	budget.settle(2, 2)
+	if got := budget.reserve(context.Background(), 1); got != 0 {
+		t.Fatalf("reserve at cap = %d, want 0", got)
+	}
+	if budget.isExhausted() {
+		t.Fatal("exhausted latched by reserve alone, before any cap-stop classification")
+	}
+	budget.markStoppedByCap()
+	if !budget.isExhausted() {
+		t.Fatal("exhausted = false after markStoppedByCap at committed cap")
+	}
+}
+
+// A nil context is a caller error by convention, but Run must not panic on
+// it (runtime derivation treats it as Background). (#45)
+func TestRunWithNilContextDoesNotPanic(t *testing.T) {
+	engine := testEngine(NewFake(Record{ProviderID: "n1", Title: "NilCtx"}))
+	plan, err := engine.Plan(Request{Purpose: PurposeHarvest, Query: testQuery(), Limit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := engine.Run(nil, plan)
+	if result.Status != RunSucceeded || len(result.Records) != 1 {
+		t.Fatalf("nil-ctx run = status %q records %d, want succeeded/1", result.Status, len(result.Records))
+	}
+}
+
+// A leg still waiting for a concurrency slot when the ENGINE bound fires
+// must end capped with the bound note, not cancelled (which would also
+// poison the run status to RunCancelled). Issue #41.
+func TestRunEngineBoundSlotWaiterIsCappedNotCancelled(t *testing.T) {
+	alpha := newBlockingProvider("alpha")
+	// Beta blocks too: whichever goroutine wins the single slot blocks in
+	// Fetch until the bound, and the other is the slot waiter — either way
+	// both legs must end capped, never cancelled.
+	beta := newBlockingProvider("beta")
+	engine := NewEngine(NewRegistry(alpha, beta), WithMaxRuntime(50*time.Millisecond), WithConcurrency(1))
+	plan, err := engine.Plan(Request{
+		Purpose: PurposeHarvest, Providers: []string{"alpha", "beta"},
+		Query: testQuery(), Limit: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := startRun(engine, context.Background(), plan)
+	// Whichever leg won the only slot is now inside Fetch; the other is
+	// the slot waiter this test targets. (Waiting on alpha specifically
+	// deadlocks when alpha is the waiter: it exits via ctx without
+	// ever entering Fetch.)
+	select {
+	case <-alpha.entered:
+	case <-beta.entered:
+	}
+	result := awaitResult(t, results)
+	if len(result.Legs) != 2 {
+		t.Fatalf("legs = %d, want 2", len(result.Legs))
+	}
+	for _, leg := range result.Legs {
+		if leg.Status != LegCapped {
+			t.Fatalf("leg %s status = %q, want capped (engine bound): %+v", leg.Provider, leg.Status, leg)
+		}
+		if leg.Error != nil {
+			t.Fatalf("leg %s engine-bound error = %+v, want nil", leg.Provider, leg.Error)
+		}
+		if countNote(leg.Notes, engineRuntimeBoundNote) != 1 {
+			t.Fatalf("leg %s notes = %+v, want exactly one bound note", leg.Provider, leg.Notes)
+		}
+	}
+	if result.Status == RunCancelled {
+		t.Fatalf("run status = cancelled, want non-cancelled (engine bound only): %+v", result.Legs)
+	}
+}
+
+// lateProvider ignores ctx in Fetch and returns a final page only when
+// released, modelling a provider that answers after the engine bound.
+type lateProvider struct {
+	descriptor Descriptor
+	entered    chan struct{}
+	release    chan struct{}
+	enterOnce  sync.Once
+}
+
+func (p *lateProvider) Describe() Descriptor { return p.descriptor }
+func (p *lateProvider) Translate(query Query) (TranslatedQuery, error) {
+	return TranslatedQuery{Provider: p.descriptor.Key, Query: query.Boolean()}, nil
+}
+func (p *lateProvider) Fetch(_ context.Context, _ TranslatedQuery, _ Cursor, _ int) (Batch, error) {
+	p.enterOnce.Do(func() { close(p.entered) })
+	<-p.release
+	return Batch{Records: []Record{{ProviderID: "late-1", Title: "Late"}}, Total: intPointer(1)}, nil
+}
+
+// Engine expiry during a successful serve must not classify as a natural
+// completion: the retained record stays, the leg ends capped with the
+// bound note. Issue #41.
+func TestRunEngineBoundDuringServeIsCappedNotComplete(t *testing.T) {
+	provider := &lateProvider{
+		descriptor: Descriptor{
+			Key: "late", Label: "late", Version: "test-v1", Available: true,
+			Purposes:   []string{PurposeHarvest, PurposeExploratory, PurposeRecall},
+			Credential: "not_required", Capabilities: Capabilities{MaxPageSize: 100, MaxRecords: 10000},
+		},
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	engine := NewEngine(NewRegistry(provider), WithMaxRuntime(30*time.Millisecond))
+	plan, err := engine.Plan(Request{Purpose: PurposeHarvest, Query: testQuery(), Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := startRun(engine, context.Background(), plan)
+	<-provider.entered
+	time.Sleep(60 * time.Millisecond) // let the 30ms engine bound fire first
+	close(provider.release)
+	result := awaitResult(t, results)
+	leg := result.Legs[0]
+	if leg.Status != LegCapped {
+		t.Fatalf("leg status = %q, want capped (engine bound during serve)", leg.Status)
+	}
+	if len(result.Records) != 1 || result.Records[0].ProviderID != "late-1" {
+		t.Fatalf("records = %+v, want the late record retained", result.Records)
+	}
+	if countNote(leg.Notes, engineRuntimeBoundNote) != 1 {
+		t.Fatalf("notes = %+v, want exactly one bound note", leg.Notes)
+	}
+	if result.Status == RunSucceeded || result.Status == RunCancelled {
+		t.Fatalf("run status = %q, want partial (capped leg, caller ctx alive)", result.Status)
 	}
 }

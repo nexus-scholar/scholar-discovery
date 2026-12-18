@@ -107,6 +107,21 @@ func TestLegacyPlanWithoutSchemaVersionLoadsAndRuns(t *testing.T) {
 	}
 }
 
+func TestFutureSchemaVersionPlanDoesNotRun(t *testing.T) {
+	plan, engine := freezeTestPlan(t)
+	plan.SchemaVersion = 999
+	result := engine.Run(context.Background(), plan)
+	if len(result.Records) != 0 {
+		t.Fatalf("future-version run fetched records: %+v", result.Records)
+	}
+	if result.Status != RunFailed {
+		t.Fatalf("run status = %q, want failed (all legs refused)", result.Status)
+	}
+	if len(result.Legs) != 1 || result.Legs[0].Status != LegSkipped || !strings.Contains(result.Plan.Legs[0].SkipReason, "schema_version 999") {
+		t.Fatalf("legs = %+v (plan legs %+v), want one skipped leg naming schema_version 999", result.Legs, result.Plan.Legs)
+	}
+}
+
 func TestInvalidJSONTagsAndLegacyDecode(t *testing.T) {
 	raw, err := json.Marshal(Invalid{Field: "providers", Message: "no providers"})
 	if err != nil {
