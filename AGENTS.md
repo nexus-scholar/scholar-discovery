@@ -1,6 +1,6 @@
 # Scholar Discovery: agent instructions
 
-This repository is a standalone Go library for scholarly discovery. Read `README.md` for current behavior and `docs/VISION.md`, `docs/V1-SPEC.md`, and `docs/ROADMAP.md` for direction. The v1 specification is a proposal, not evidence that a feature exists. Do not describe planned behavior as implemented.
+This repository is a standalone Go library for scholarly discovery. Read `README.md` and `guide/` for usage and `docs/README.md` for contributor references. The v1 specification is a proposal, not evidence that a feature exists. Do not describe planned behavior as implemented.
 
 ## Boundaries
 
@@ -15,7 +15,8 @@ This repository is a standalone Go library for scholarly discovery. Read `README
 
 - `discovery/`: provider-neutral models, planning, execution, optional capabilities and fake provider.
 - `providers/`: built-in provider adapters and shared HTTP helpers.
-- `docs/`: vision, proposed v1 requirements and future ideas.
+- `guide/`: public documentation for researchers, applications and agents.
+- `docs/`: contributor references and design proposals.
 - `.agents/skills/`: focused instructions for provider and core changes.
 
 ## Workflow
