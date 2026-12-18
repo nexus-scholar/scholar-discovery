@@ -24,10 +24,10 @@ A Go developer can integrate scholarly discovery into an application, understand
 
 ### 2. Structured queries and planning
 
-- Support a portable structured scholarly query with concept terms, AND/OR grouping, year range, language, and open-access filtering where providers support them.
+- Support a portable structured scholarly query with concept terms, AND/OR grouping, year range, language, open-access, and publication-type filtering where providers support them. Publication types use the closed vocabulary `article`, `book`, `dataset`, `dissertation`, `preprint`, and `review`. Sorting uses the presets `relevance` (the default when unset), `newest`, and `most_cited`.
 - Produce a plan without network calls: selected providers, translated query, effective limits, applied and unapplied filters, and warnings. Translation must report meaningful changes.
-- Support **strict** mode, which refuses execution when requested semantics cannot be represented, and **best-effort** mode, which proceeds with explicit per-provider warnings. Define precisely which translation changes trigger refusal and test them.
-- Decouple the public search operation from Nexus-specific purpose categories; if presets remain, they are optional conveniences rather than a prerequisite.
+- Support **strict** mode (`Request.Strict`), which refuses planning when requested semantics cannot be represented, and **best-effort** mode (the default), which proceeds with explicit per-provider warnings. Strict planning returns the populated plan with a structured `Invalid` error on field `strict` naming each offending provider and its dimensions. The trigger dimensions are `from_year`, `to_year`, `year_range`, `languages`, `open_access`, `types`, and `sort`; a `sort` of `relevance` is the default no-op and does not trigger. Structural approximations such as `boolean_operators` and skipped legs do not trigger refusal.
+- Decouple the public search operation from Nexus-specific purpose categories; if presets remain, they are optional conveniences rather than a prerequisite. Purpose is optional: an empty purpose is valid, disables per-provider purpose gating, and lets all selected available providers run; a non-empty purpose keeps its existing validation and gating.
 - Validate inputs and report structured, actionable errors. Query and safety limits have documented defaults; application-configurable limits must not override upstream hard limits.
 
 ### 3. Execution and results

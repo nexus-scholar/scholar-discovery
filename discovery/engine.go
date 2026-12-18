@@ -12,11 +12,12 @@ import (
 )
 
 type Request struct {
-	Purpose   string   `json:"purpose"`
+	Purpose   string   `json:"purpose,omitempty"`
 	Providers []string `json:"providers,omitempty"`
 	Query     Query    `json:"query"`
 	Limit     int      `json:"limit,omitempty"`
 	PageSize  int      `json:"page_size,omitempty"`
+	Strict    bool     `json:"strict,omitempty"`
 }
 
 type PlannedLeg struct {
@@ -121,7 +122,7 @@ func (e *Engine) Providers() []Descriptor {
 // Plan validates and translates a request without touching the network.
 func (e *Engine) Plan(request Request) (Plan, error) {
 	plan := Plan{Purpose: request.Purpose, Warnings: []string{}}
-	if !ValidPurpose(request.Purpose) {
+	if request.Purpose != "" && !ValidPurpose(request.Purpose) {
 		return plan, invalid("purpose", "use harvest, exploratory or recall")
 	}
 	query := request.Query.Normalize()
@@ -170,7 +171,63 @@ func (e *Engine) Plan(request Request) (Plan, error) {
 		return plan, invalid("providers", "provide at least one provider")
 	}
 	plan.Digest = planDigest(plan)
+	if request.Strict {
+		if err := strictError(plan); err != nil {
+			return plan, err
+		}
+	}
 	return plan, nil
+}
+
+// strictDimensions are the requested semantic dimensions whose absence from a
+// non-skipped leg's translation refuses a strict plan, in reporting order.
+// Structural approximations (for example boolean_operators) are not listed.
+// A sort of "relevance" is the default ordering and counts as a no-op, not a
+// requested dimension (see dimensionRequested), matching the fake provider.
+var strictDimensions = []string{"from_year", "to_year", "year_range", "languages", "open_access", "types", "sort"}
+
+func dimensionRequested(dimension string, query Query) bool {
+	switch dimension {
+	case "from_year":
+		return query.FromYear != nil
+	case "to_year":
+		return query.ToYear != nil
+	case "year_range":
+		return query.FromYear != nil || query.ToYear != nil
+	case "languages":
+		return len(query.Languages) > 0
+	case "open_access":
+		return query.OpenAccess
+	case "types":
+		return len(query.Types) > 0
+	case "sort":
+		return query.Sort != "" && query.Sort != "relevance"
+	}
+	return false
+}
+
+// strictError lists, in leg order, each non-skipped leg that left a requested
+// semantic dimension unapplied, with dimensions in strictDimensions order.
+func strictError(plan Plan) error {
+	offenders := make([]string, 0, len(plan.Legs))
+	for _, leg := range plan.Legs {
+		if leg.Skipped {
+			continue
+		}
+		dimensions := make([]string, 0, len(strictDimensions))
+		for _, dimension := range strictDimensions {
+			if contains(leg.Translated.Unapplied, dimension) && dimensionRequested(dimension, plan.Query) {
+				dimensions = append(dimensions, dimension)
+			}
+		}
+		if len(dimensions) > 0 {
+			offenders = append(offenders, leg.Provider+": "+strings.Join(dimensions, ", "))
+		}
+	}
+	if len(offenders) == 0 {
+		return nil
+	}
+	return invalid("strict", "unapplied requested dimensions: "+strings.Join(offenders, "; "))
 }
 
 func (e *Engine) planLeg(provider Provider, key, purpose string, query Query, limit, pageSize int) PlannedLeg {
@@ -183,7 +240,7 @@ func (e *Engine) planLeg(provider Provider, key, purpose string, query Query, li
 		if leg.SkipReason == "" {
 			leg.SkipReason = "provider is not available"
 		}
-	case !contains(descriptor.Purposes, purpose):
+	case purpose != "" && !contains(descriptor.Purposes, purpose):
 		leg.Skipped = true
 		leg.SkipReason = "provider does not support " + purpose + " requests"
 	}
