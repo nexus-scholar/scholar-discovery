@@ -49,7 +49,10 @@ const (
 )
 
 type Config struct {
-	Enabled    bool
+	Enabled bool
+	// BaseURL is the API root. A trailing slash is removed and a cleartext
+	// http URL is upgraded to https except for loopback hosts (see
+	// httpx.NormalizeBaseURL).
 	BaseURL    string
 	HTTPClient *http.Client
 }
@@ -60,7 +63,7 @@ func New(config Config) *Provider {
 	if config.BaseURL == "" {
 		config.BaseURL = "https://export.arxiv.org/api"
 	}
-	config.BaseURL = strings.TrimRight(config.BaseURL, "/")
+	config.BaseURL = httpx.NormalizeBaseURL(config.BaseURL)
 	if config.HTTPClient == nil {
 		config.HTTPClient = &http.Client{Timeout: 20 * time.Second}
 	}
@@ -226,18 +229,28 @@ func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQue
 			return discovery.Batch{}, err
 		}
 		total := feed.total()
-		start += len(feed.Entries)
 		if !filtering && total != nil {
 			reported := *total
 			batch.Total = &reported
 		}
-		for _, entry := range feed.Entries {
+		// Oversized-page guard: a feed must never grow the batch past the
+		// requested pageSize (the server may ignore max_results). The
+		// cursor below advances only past entries actually consumed from
+		// this feed, so any remainder of an oversized feed is re-fetched
+		// by the next Fetch instead of being skipped past the cursor.
+		consumed := len(feed.Entries)
+		for index, entry := range feed.Entries {
+			if len(batch.Records) >= pageSize {
+				consumed = index
+				break
+			}
 			record := entry.record()
 			if filtering && !withinYears(record.Year, fromYear, toYear) {
 				continue
 			}
 			batch.Records = append(batch.Records, record)
 		}
+		start += consumed
 		more := len(feed.Entries) > 0
 		switch {
 		case !more:
@@ -578,8 +591,18 @@ func quote(term string) string {
 	return `"` + term + `"`
 }
 
+// collapse collapses whitespace and strips any remaining C0/DEL/bidi
+// controls, so fields built directly for Fetch/Resolve callers are clean
+// even without engine acceptance.
 func collapse(value string) string {
-	return strings.Join(strings.Fields(value), " ")
+	cleaned := strings.Join(strings.Fields(value), " ")
+	cleaned = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+			return -1
+		}
+		return r
+	}, cleaned)
+	return strings.Join(strings.Fields(cleaned), " ")
 }
 
 func shorten(value string, limit int) string {

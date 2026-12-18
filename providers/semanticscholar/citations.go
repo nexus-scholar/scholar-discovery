@@ -101,6 +101,7 @@ func (p *Provider) CitationPage(ctx context.Context, request discovery.CitationR
 		if yearUnknown {
 			unknownYear++
 		}
+		record.Metadata = discovery.SanitizeMetadata(record.Metadata)
 		batch.Records = append(batch.Records, record)
 		batch.Edges = append(batch.Edges, discovery.CitationEdge{From: seedEndpoint, To: record.Endpoint()})
 	}

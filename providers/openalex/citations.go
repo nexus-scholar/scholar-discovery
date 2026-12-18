@@ -88,6 +88,7 @@ func (p *Provider) referencePage(ctx context.Context, request discovery.Citation
 	}
 	for _, work := range envelope.Results {
 		record := work.record()
+		record.Metadata = discovery.SanitizeMetadata(record.Metadata)
 		batch.Records = append(batch.Records, record)
 		batch.Edges = append(batch.Edges, discovery.CitationEdge{From: seedEndpoint, To: record.Endpoint()})
 	}
@@ -151,6 +152,7 @@ func (p *Provider) citingPage(ctx context.Context, request discovery.CitationReq
 	}
 	for _, work := range envelope.Results {
 		record := work.record()
+		record.Metadata = discovery.SanitizeMetadata(record.Metadata)
 		batch.Records = append(batch.Records, record)
 		batch.Edges = append(batch.Edges, discovery.CitationEdge{From: seedEndpoint, To: record.Endpoint()})
 	}

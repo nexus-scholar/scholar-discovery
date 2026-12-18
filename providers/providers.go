@@ -58,7 +58,10 @@ type Config struct {
 	Timeout time.Duration
 	// BaseURLs overrides a provider's base URL by provider key (for
 	// example "crossref"). Empty values use the adapter default and
-	// unknown keys are ignored, matching Intervals.
+	// unknown keys are ignored, matching Intervals. Values pass through
+	// httpx.NormalizeBaseURL in each adapter: trailing slashes are
+	// trimmed and cleartext http is upgraded to https except for
+	// loopback hosts.
 	BaseURLs map[string]string
 	// Intervals overrides the minimum interval between requests by provider key.
 	// A zero interval disables the local throttle for that provider.

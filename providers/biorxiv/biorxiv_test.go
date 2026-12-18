@@ -672,3 +672,92 @@ func hasNote(notes []string, fragment string) bool {
 func hasWarning(warnings []string, fragment string) bool {
 	return hasNote(warnings, fragment)
 }
+
+func TestFetchStopsAtScannedOffsetCeilingWithoutRequesting(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		_, _ = w.Write([]byte(envelopeFixture(20000, maxScannedOffset)))
+	}))
+	defer server.Close()
+
+	provider := New(Config{Enabled: true, BaseURL: server.URL})
+	translated, err := provider.Translate(discovery.Query{Concepts: []discovery.Concept{{Terms: []string{"weed"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := provider.Fetch(context.Background(), translated, discovery.Cursor{Offset: maxScannedOffset}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requests != 0 {
+		t.Fatalf("requests = %d, want 0 at the scanned-offset ceiling", requests)
+	}
+	if batch.HasMore || len(batch.Records) != 0 || batch.Next.Offset != maxScannedOffset {
+		t.Fatalf("batch = %+v, want empty, no-more paging at the ceiling cursor", batch)
+	}
+	if !hasWarning(batch.Warnings, "scanned-offset ceiling") {
+		t.Fatalf("warnings = %+v, want the scanned-offset ceiling warning", batch.Warnings)
+	}
+}
+
+func TestFetchStopsMidScanAtScannedOffsetCeiling(t *testing.T) {
+	requests := 0
+	entries := make([]string, recordsPerPage)
+	for index := range entries {
+		entries[index] = entryFixture(fmt.Sprintf("10.1/background-%d", index), "Unrelated background", "2024-01-02", "nothing relevant")
+	}
+	page := strings.Join(entries, ",")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		_, _ = w.Write([]byte(fmt.Sprintf(`{"messages":[{"status":"ok","cursor":%d,"count":30,"total":"20000"}],"collection":[%s]}`, maxScannedOffset-10, page)))
+	}))
+	defer server.Close()
+
+	provider := New(Config{Enabled: true, BaseURL: server.URL})
+	translated, err := provider.Translate(discovery.Query{Concepts: []discovery.Concept{{Terms: []string{"rare term"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := provider.Fetch(context.Background(), translated, discovery.Cursor{Offset: maxScannedOffset - 10}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requests != 1 {
+		t.Fatalf("requests = %d, want 1 (the scan stops as soon as the ceiling is crossed)", requests)
+	}
+	if batch.HasMore || len(batch.Records) != 0 {
+		t.Fatalf("batch = %+v, want no records and no-more paging at the ceiling", batch)
+	}
+	if want := maxScannedOffset - 10 + recordsPerPage; batch.Next.Offset != want {
+		t.Fatalf("next offset = %d, want %d (the scanned cursor that crossed the ceiling)", batch.Next.Offset, want)
+	}
+	if !hasWarning(batch.Warnings, "scanned-offset ceiling") {
+		t.Fatalf("warnings = %+v, want the scanned-offset ceiling warning", batch.Warnings)
+	}
+}
+
+func TestFetchPageFilledExactlyAtCeilingReportsNoMore(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(envelopeFixture(20000, maxScannedOffset,
+			entryFixture("10.1/a", "Weed at the ceiling", "2024-01-02", ""),
+		)))
+	}))
+	defer server.Close()
+
+	provider := New(Config{Enabled: true, BaseURL: server.URL})
+	translated, err := provider.Translate(discovery.Query{Concepts: []discovery.Concept{{Terms: []string{"weed"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := provider.Fetch(context.Background(), translated, discovery.Cursor{Offset: maxScannedOffset - 1}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Records) != 1 || batch.HasMore || batch.Next.Offset != maxScannedOffset {
+		t.Fatalf("batch = %+v, want the matching record and no-more paging at the ceiling", batch)
+	}
+	if !hasWarning(batch.Warnings, "scanned-offset ceiling") {
+		t.Fatalf("warnings = %+v, want the scanned-offset ceiling warning", batch.Warnings)
+	}
+}

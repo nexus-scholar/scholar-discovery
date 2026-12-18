@@ -194,6 +194,9 @@ func (e *Engine) PlanCitations(request CitationRequest, providers []string) ([]C
 				leg.SkipReason = "provider does not implement citation reads"
 			}
 		}
+		if leg.Skipped {
+			leg.SkipReason = cleanMessage(leg.SkipReason)
+		}
 		legs = append(legs, leg)
 	}
 	return legs, nil

@@ -64,9 +64,12 @@ var pubmedPublicationTypes = map[string]string{
 // parameter and defaults to toolName when empty; NCBI expects tool and
 // ContactEmail to be registered values.
 type Config struct {
-	Enabled      bool
-	APIKey       func() string
-	Tool         string
+	Enabled bool
+	APIKey  func() string
+	Tool    string
+	// BaseURL is the E-utilities root. A trailing slash is removed and a
+	// cleartext http URL is upgraded to https except for loopback hosts
+	// (see httpx.NormalizeBaseURL).
 	BaseURL      string
 	ContactEmail func() string
 	HTTPClient   *http.Client
@@ -78,7 +81,7 @@ func New(config Config) *Provider {
 	if config.BaseURL == "" {
 		config.BaseURL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 	}
-	config.BaseURL = strings.TrimRight(config.BaseURL, "/")
+	config.BaseURL = httpx.NormalizeBaseURL(config.BaseURL)
 	config.Tool = strings.TrimSpace(config.Tool)
 	if config.Tool == "" {
 		config.Tool = toolName
@@ -618,7 +621,9 @@ func flatten(kind string, entries map[string]json.RawMessage) []string {
 		if len(values) == 0 {
 			continue
 		}
-		out = append(out, "PubMed "+kind+" "+key+": "+shorten(strings.Join(values, "; "), 160))
+		// The map key is provider-controlled text persisted into notes,
+		// so it is collapsed and shortened like the values.
+		out = append(out, "PubMed "+kind+" "+shorten(collapse(key), 160)+": "+shorten(strings.Join(values, "; "), 160))
 		if len(out) == 5 {
 			break
 		}
@@ -1051,8 +1056,18 @@ func first(values []string) string {
 	return ""
 }
 
+// collapse collapses whitespace and strips any remaining C0/DEL/bidi
+// controls, so fields built directly for Fetch/Resolve callers are clean
+// even without engine acceptance.
 func collapse(value string) string {
-	return strings.Join(strings.Fields(value), " ")
+	cleaned := strings.Join(strings.Fields(value), " ")
+	cleaned = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+			return -1
+		}
+		return r
+	}, cleaned)
+	return strings.Join(strings.Fields(cleaned), " ")
 }
 
 func shorten(value string, limit int) string {

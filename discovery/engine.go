@@ -3,7 +3,9 @@ package discovery
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -71,21 +73,104 @@ type Result struct {
 	Legs           []LegResult `json:"legs"`
 	Records        []Record    `json:"records"`
 	DuplicateCount int         `json:"duplicate_count"`
-	// BudgetExhausted is true when the per-run record cap (Plan.TotalLimit)
-	// stopped at least one leg. It is false when a leg merely hit its own
-	// per-leg cap, and false when no run cap was set.
+	// BudgetExhausted is true only when the run actually consumed the whole
+	// per-run record cap (Plan.TotalLimit > 0 and the committed accepted
+	// count reached TotalLimit at run end) AND at least one leg stopped
+	// because it still wanted more records than the spent budget allowed.
+	// It is false when no run cap was set, when a leg merely hit its own
+	// per-leg cap, and when the records happened to end exactly at the cap
+	// with every leg completing naturally (no leg wanted another page).
 	BudgetExhausted bool   `json:"budget_exhausted,omitempty"`
 	Error           string `json:"error,omitempty"`
 	StartedAt       string `json:"started_at"`
 	FinishedAt      string `json:"finished_at"`
 }
 
+// Engine executes plans against a Registry. Configure its fields at
+// construction (see NewEngine options) or before first use, and do not
+// mutate them while Plan or Run calls are in flight: concurrent calls read
+// the fields without synchronization, so mutating them mid-run is a data
+// race the caller must prevent, for example by configuring the Engine once
+// and sharing it unchanged thereafter.
+//
+// With its fields left unchanged, concurrent Plan and Run calls on the same
+// Engine are safe with respect to Engine state, because all per-run state
+// (the run budget and progress serialization) is local to a call. Provider
+// implementations and host functions reached through the engine — provider
+// Describe/Translate/Fetch methods, any credential lookups behind them, and
+// RetryDelay — may be called concurrently from multiple legs and runs and
+// must themselves be safe for concurrent use. The Registry synchronizes its
+// own registration map, but not provider internals.
 type Engine struct {
 	Registry      *Registry
 	GlobalCeiling int
 	Attempts      int
 	RetryDelay    func(attempt int) time.Duration
 	Concurrency   int
+	// MaxRuntime bounds the elapsed wall-clock time of one Run. A positive
+	// value is the engine bound (a sooner caller deadline still wins by
+	// context propagation). Zero or negative means DefaultMaxRuntime, but
+	// that default is applied only when the caller's context carries no
+	// deadline, so a caller-supplied deadline is never silently tightened.
+	// The bound is run-level: per-request HTTP client timeouts inside a
+	// provider still apply to each request and neither replaces the other.
+	// Expiry by this bound ends legs LegCapped with note
+	// "engine runtime bound exceeded; leg stopped" (see runtimeContext);
+	// caller cancellation/deadlines keep the LegCancelled semantics.
+	MaxRuntime time.Duration
+}
+
+// DefaultMaxRuntime is the run bound applied when Engine.MaxRuntime is not
+// positive and the caller's context has no deadline. Ten minutes is far
+// beyond a well-behaved run (bounded legs, pages and retries) while still
+// guaranteeing a deadline-less caller cannot hang forever on slow-trickle
+// providers.
+const DefaultMaxRuntime = 10 * time.Minute
+
+// errEngineRuntimeBound is the cancellation cause for engine-bound expiry,
+// distinguishing it from caller cancellation and caller deadlines.
+var errEngineRuntimeBound = errors.New("engine runtime bound exceeded")
+
+const engineRuntimeBoundNote = "engine runtime bound exceeded; leg stopped"
+
+// runtimeBound resolves the engine timer for one run: a positive
+// MaxRuntime always arms it (a sooner caller deadline still wins by
+// propagation); otherwise the default arms only when the caller set no
+// deadline, and zero means "no engine timer, the caller's deadline rules".
+func (e *Engine) runtimeBound(ctx context.Context) time.Duration {
+	bound := time.Duration(0)
+	if e != nil {
+		bound = e.MaxRuntime
+	}
+	if bound > 0 {
+		return bound
+	}
+	if _, callerHasDeadline := ctx.Deadline(); callerHasDeadline {
+		return 0
+	}
+	return DefaultMaxRuntime
+}
+
+// runtimeContext derives the per-run context for RunWithProgress. It uses
+// context.WithCancelCause so an expiry of the engine's own bound (explicit
+// MaxRuntime, or DefaultMaxRuntime when the caller set no deadline) is
+// distinguishable via context.Cause from caller cancellation/deadlines,
+// which propagate as their own cause.
+func (e *Engine) runtimeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	derived, cancel := context.WithCancelCause(ctx)
+	bound := e.runtimeBound(ctx)
+	if bound <= 0 {
+		return derived, func() { cancel(context.Canceled) }
+	}
+	timer := time.AfterFunc(bound, func() { cancel(errEngineRuntimeBound) })
+	return derived, func() {
+		timer.Stop()
+		cancel(context.Canceled)
+	}
+}
+
+func engineBoundExceeded(ctx context.Context) bool {
+	return errors.Is(context.Cause(ctx), errEngineRuntimeBound)
 }
 
 // Option configures an Engine at construction. Options are applied in
@@ -114,6 +199,12 @@ func WithRetryDelay(delay func(attempt int) time.Duration) Option {
 	return func(e *Engine) { e.RetryDelay = delay }
 }
 
+// WithMaxRuntime sets the run-level elapsed-time bound. A zero or negative
+// value selects the documented default (see Engine.MaxRuntime).
+func WithMaxRuntime(maxRuntime time.Duration) Option {
+	return func(e *Engine) { e.MaxRuntime = maxRuntime }
+}
+
 func NewEngine(registry *Registry, options ...Option) *Engine {
 	engine := &Engine{Registry: registry}
 	for _, option := range options {
@@ -132,6 +223,12 @@ func (e *Engine) Providers() []Descriptor {
 }
 
 // Plan validates and translates a request without touching the network.
+//
+// Plan captures each provider's descriptor, caps and TranslatedQuery at
+// planning time, and Run replays the stored translation verbatim. The
+// provider set must therefore be stable between Plan and Run: replacing or
+// re-registering a provider key in between would feed the older translation
+// to the newer provider's Fetch. Re-plan after changing the registry.
 func (e *Engine) Plan(request Request) (Plan, error) {
 	plan := Plan{Purpose: request.Purpose, Warnings: []string{}}
 	if request.Purpose != "" && !ValidPurpose(request.Purpose) {
@@ -256,9 +353,10 @@ func (e *Engine) planLeg(provider Provider, key, purpose string, query Query, li
 		if leg.SkipReason == "" {
 			leg.SkipReason = "provider is not available"
 		}
+		leg.SkipReason = cleanMessage(leg.SkipReason)
 	case purpose != "" && !contains(descriptor.Purposes, purpose):
 		leg.Skipped = true
-		leg.SkipReason = "provider does not support " + purpose + " requests"
+		leg.SkipReason = cleanMessage("provider does not support " + purpose + " requests")
 	}
 	if leg.Skipped {
 		return leg
@@ -281,7 +379,7 @@ func (e *Engine) planLeg(provider Provider, key, purpose string, query Query, li
 	translated, err := provider.Translate(query)
 	if err != nil {
 		leg.Skipped = true
-		leg.SkipReason = err.Error()
+		leg.SkipReason = cleanMessage(err.Error())
 		return leg
 	}
 	leg.Translated = translated
@@ -290,7 +388,9 @@ func (e *Engine) planLeg(provider Provider, key, purpose string, query Query, li
 
 // Resolve performs an optional known-item lookup through one registered
 // provider. Adapters without identifier support are refused by capability
-// rather than silently returning an empty result.
+// rather than silently returning an empty result. The returned record
+// passes through the same acceptance hygiene as a search record (see
+// sanitizeRecordFields), including the Metadata bounds.
 //
 // Gating follows the identifier supplied: a DOI lookup requires
 // ResolveByDOI and a provider-ID lookup requires ResolveByID. When both
@@ -328,12 +428,21 @@ func (e *Engine) Resolve(ctx context.Context, providerKey string, id Identifier)
 	if record.Provider == "" {
 		record.Provider = providerKey
 	}
+	record = sanitizeRecordFields(record)
+	// Resolve returns a single record with no leg to note truncation on, so
+	// the retained-size caps apply silently here (see runLeg for the noted
+	// search path).
+	truncateRecordForSize(&record)
 	return record, nil
 }
 
 // Run executes a plan with one bounded, cancellable leg per provider. Provider
 // failures stay on their leg; a run never discards a successful leg's records
-// or claims coverage the provider did not report.
+// or claims coverage the provider did not report. As with Plan, the provider
+// set must be stable between planning and running (see Plan): Run feeds the
+// stored translation to whatever provider is currently registered under the
+// leg's key. See RunWithProgress for run-entry revalidation of handcrafted
+// plans, panic containment, and cancellation precedence.
 func (e *Engine) Run(ctx context.Context, plan Plan) Result {
 	return e.RunWithProgress(ctx, plan, nil)
 }
@@ -350,7 +459,10 @@ const ProgressPage = "page"
 // so far in the run. Records holds only the page just accepted, in page
 // order; it has not been duplicate-annotated yet, so Duplicate is false at
 // callback time. annotateDuplicates runs only when the run completes, so
-// the final Result.Records is authoritative for duplicate flags. Callbacks
+// the final Result.Records is authoritative for duplicate flags. The
+// Records in a Progress event are deep copies (metadata maps, author slices
+// and record pointers are cloned at report time), so a callback may freely
+// mutate or retain them without affecting the final Result. Callbacks
 // are serialized and run synchronously; they should return promptly. See
 // RunWithProgress for ordering and cancellation semantics. The Event field
 // is tagged json:"event" while the older fields keep their untagged
@@ -381,24 +493,69 @@ type Progress struct {
 // Callbacks are serialized with a mutex and invoked synchronously on the
 // reporting leg, so a callback blocks its leg (backpressure for that
 // provider, and for other legs waiting to report) until it returns: keep
-// callbacks prompt. Events for one provider preserve page order; across
+// callbacks prompt. Waiting for the progress mutex is not ctx-interruptible
+// either: a leg whose callback is stuck behind another leg's callback
+// proceeds only when that callback returns, even if ctx has been cancelled.
+// Events for one provider preserve page order; across
 // providers, interleaving follows completion order under the engine's
 // concurrency bound and is not otherwise ordered. Streamed records have
 // Duplicate=false at callback time because annotateDuplicates runs only at
 // completion; trust the final Result.Records for duplicates.
 //
+// Run-entry revalidation: a handcrafted or persisted Plan is defensively
+// revalidated before any leg launches, regardless of its stored digest, and
+// Result.Plan carries the effective (revalidated) plan — the caller's plan
+// value is not mutated. TotalLimit is clamped to [0, 1000000] (negative
+// becomes 0, meaning no run cap). Legs beyond MaxProviders are marked
+// skipped without launching, so a handcrafted plan cannot spawn unbounded
+// goroutines. A non-skipped leg whose Cap is not positive stops capped
+// without fetching. A Cap above the legitimate maximum — the smaller of the
+// provider's MaxRecords (when positive), the engine ceiling and 1000000 —
+// is clamped down to that maximum. A PageSize at or below zero becomes
+// DefaultPageSize, and any PageSize is clamped to the provider's
+// MaxPageSize (or MaxPageSize when the provider reports none). Plans
+// produced by Plan already satisfy every bound, so their behavior is
+// unchanged. A provider whose Describe panics during this revalidation
+// fails its leg (LegFailed) without fetching.
+//
+// A leg waiting for a free concurrency slot selects on ctx.Done: if ctx
+// ends first, the leg is LegCancelled without calling Fetch. A panic in
+// Fetch, in RetryDelay, or in the progress callback is contained to its
+// leg: the leg becomes LegFailed with a sanitized error (the panic value
+// itself is never copied into the result, so it cannot leak credentials or
+// stack dumps), any outstanding run-budget reservation for that leg is
+// released, and other legs' records are preserved.
+//
 // Cancelling ctx stops a leg at its next page boundary or fetch error (an
 // in-flight callback is not interrupted, and a page already fetched may
 // still be reported); no further pages are fetched for that leg and the
-// returned Result and its legs carry the cancelled status. A nil callback
-// behaves exactly like Run.
+// returned Result and its legs carry the cancelled status. Cancellation
+// precedence: after a serve's records are accepted (and reported), the leg
+// rechecks ctx before any terminal classification — complete, empty page,
+// repeated or seen cursor, no-progress, page bound, or cap. If ctx is
+// already done at that point the leg is LegCancelled (records retained,
+// Error set) even when the same serve would otherwise have completed or
+// capped the leg, and the run status agrees (RunCancelled). The same
+// precedence holds at the top of the loop, where the ctx check precedes
+// budget reservation, so cancellation also wins over a budget-exhaustion
+// stop when both would fire. A nil callback behaves exactly like Run.
 func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(Progress)) Result {
+	plan, validationPanics := e.revalidatePlanForRun(plan)
+	callerCtx := ctx
+	ctx, cancelRun := e.runtimeContext(ctx)
+	defer cancelRun()
 	result := Result{Plan: plan, Legs: make([]LegResult, len(plan.Legs)), Records: []Record{}, StartedAt: timestamp()}
 	var progressMu sync.Mutex
 	report := func(progress Progress) {
 		if callback == nil {
 			return
 		}
+		// Clone before taking the lock: the reporting leg owns the slice
+		// until the callback runs, and keeping the copy outside the lock
+		// shortens the serialized section. The callback then receives
+		// records whose maps, slices and pointers share nothing with the
+		// records retained for the final Result.
+		progress.Records = cloneProgressRecords(progress.Records)
 		progressMu.Lock()
 		defer progressMu.Unlock()
 		callback(progress)
@@ -411,6 +568,15 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 		if leg.Skipped {
 			result.Legs[index].Status = LegSkipped
 			result.Legs[index].Notes = append(result.Legs[index].Notes, leg.SkipReason)
+		} else if recovered, panicked := validationPanics[index]; panicked {
+			now := timestamp()
+			result.Legs[index].Status = LegFailed
+			result.Legs[index].Error = panicProviderError(leg.Provider, recovered)
+			result.Legs[index].StartedAt = now
+			result.Legs[index].FinishedAt = now
+		} else if leg.Cap <= 0 {
+			result.Legs[index].Status = LegCapped
+			result.Legs[index].Notes = appendNote(result.Legs[index].Notes, "leg cap is not positive at run entry; leg stopped capped without fetching")
 		}
 	}
 	concurrency := e.Concurrency
@@ -420,14 +586,17 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 	slots := make(chan struct{}, concurrency)
 	var budget *runBudget
 	if plan.TotalLimit > 0 {
-		budget = &runBudget{remaining: plan.TotalLimit}
+		budget = newRunBudget(plan.TotalLimit)
 	}
 	var group sync.WaitGroup
 	for index, leg := range plan.Legs {
-		if leg.Skipped {
+		if leg.Skipped || leg.Cap <= 0 {
 			continue
 		}
-		provider, ok := e.Registry.Provider(leg.Provider)
+		if _, panicked := validationPanics[index]; panicked {
+			continue
+		}
+		provider, ok := e.lookupProvider(leg.Provider)
 		if !ok {
 			result.Legs[index].Status = LegSkipped
 			result.Legs[index].Notes = append(result.Legs[index].Notes, "provider is no longer registered")
@@ -436,7 +605,22 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 		group.Add(1)
 		go func(index int, leg PlannedLeg, provider Provider) {
 			defer group.Done()
-			slots <- struct{}{}
+			// Contain any panic escaping runLeg (which recovers its own
+			// leg panics and returns a LegFailed result): the slot has
+			// not been acquired yet on some of these paths, and on paths
+			// where it has, the deferred slot release below is
+			// registered before runLeg runs and still executes.
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					result.Legs[index] = panickedLegResult(leg, recovered)
+				}
+			}()
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				result.Legs[index] = cancelledLegResult(leg, ctx.Err())
+				return
+			}
 			defer func() { <-slots }()
 			result.Legs[index] = e.runLeg(ctx, provider, leg, report, budget)
 		}(index, leg, provider)
@@ -449,61 +633,256 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 	if budget != nil && budget.isExhausted() {
 		result.BudgetExhausted = true
 	}
-	result.Status, result.Error = runStatus(ctx, result.Legs)
+	// Status is judged against the caller's context, not the derived one:
+	// an engine-bound expiry ends legs LegCapped, and the derived ctx being
+	// done must not relabel the capped run as cancelled.
+	result.Status, result.Error = runStatus(callerCtx, result.Legs)
 	result.FinishedAt = timestamp()
 	return result
 }
 
-// runBudget is the shared per-run record budget. remaining counts slots not
-// yet reserved or committed to an accepted record, so the sum of accepted
-// records across legs can never exceed the run cap: a leg reserves slots
-// before each acceptance serve (whether the records come from a fresh fetch
-// or from the leg's oversized-page buffer) and releases the unused part
-// after counting how many records it appended in that serve. Buffered
-// records hold no reservation while waiting, so each accepted record is
-// covered by exactly one granted reservation and TotalLimit stays exact.
-type runBudget struct {
-	mu        sync.Mutex
-	remaining int
-	exhausted bool
+// revalidatePlanForRun defensively clamps a handcrafted or persisted plan
+// at run entry, regardless of its stored digest (see RunWithProgress for the
+// rules). The caller's plan is not mutated: the returned plan carries a
+// copied Legs slice. The second result maps a leg index to the value its
+// provider's Describe panicked with during revalidation, so the caller can
+// fail that leg without launching it. Plans produced by Plan already
+// satisfy every bound and pass through with identical values.
+func (e *Engine) revalidatePlanForRun(plan Plan) (Plan, map[int]any) {
+	effective := plan
+	effective.Legs = append([]PlannedLeg(nil), plan.Legs...)
+	if effective.TotalLimit < 0 {
+		effective.TotalLimit = 0
+	} else if effective.TotalLimit > 1_000_000 {
+		effective.TotalLimit = 1_000_000
+	}
+	panics := map[int]any{}
+	engineCeiling := GlobalCeiling
+	if e != nil {
+		engineCeiling = e.ceiling()
+	}
+	for index := range effective.Legs {
+		leg := &effective.Legs[index]
+		if leg.Skipped {
+			continue
+		}
+		if index >= MaxProviders {
+			leg.Skipped = true
+			leg.SkipReason = "leg dropped at run entry: plan exceeds the maximum number of providers"
+			continue
+		}
+		legitMax := engineCeiling
+		if legitMax > 1_000_000 {
+			legitMax = 1_000_000
+		}
+		legitSource := "engine_ceiling"
+		maxPageSize := MaxPageSize
+		if provider, ok := e.lookupProvider(leg.Provider); ok {
+			descriptor, recovered := describeRecovered(provider)
+			if recovered != nil {
+				panics[index] = recovered
+				continue
+			}
+			if max := descriptor.Capabilities.MaxPageSize; max > 0 {
+				maxPageSize = max
+			}
+			if max := descriptor.Capabilities.MaxRecords; max > 0 && max < legitMax {
+				legitMax, legitSource = max, "provider_ceiling"
+			}
+		}
+		if leg.Cap <= 0 {
+			leg.Cap = 0
+		} else if leg.Cap > legitMax {
+			leg.Cap, leg.CapSource = legitMax, legitSource
+		}
+		if leg.PageSize <= 0 {
+			leg.PageSize = DefaultPageSize
+		}
+		if leg.PageSize > maxPageSize {
+			leg.PageSize = maxPageSize
+		}
+	}
+	return effective, panics
 }
 
-// reserve takes up to want slots and returns how many were taken (zero when
-// the run budget is empty, which also records exhaustion for the result).
-func (b *runBudget) reserve(want int) int {
+func (e *Engine) lookupProvider(key string) (Provider, bool) {
+	if e == nil || e.Registry == nil {
+		return nil, false
+	}
+	return e.Registry.Provider(key)
+}
+
+// describeRecovered calls Describe and reports a panic instead of letting it
+// escape a run-entry validation loop that iterates legs sequentially.
+func describeRecovered(provider Provider) (descriptor Descriptor, recovered any) {
+	defer func() { recovered = recover() }()
+	descriptor = provider.Describe()
+	return descriptor, nil
+}
+
+// panicProviderError converts a recovered panic into a leg error. The panic
+// value is deliberately not copied into the message: it may carry
+// credentials or other sensitive text, and a raw panic dump (let alone a
+// stack trace) must never reach results or storage. Only its type is kept,
+// bounded by cleanMessage like every other provider message.
+func panicProviderError(provider string, recovered any) *ProviderError {
+	return &ProviderError{
+		Provider: provider,
+		Code:     CodeProvider,
+		Message:  cleanMessage(fmt.Sprintf("provider leg panicked (%T)", recovered)),
+	}
+}
+
+func panickedLegResult(leg PlannedLeg, recovered any) LegResult {
+	now := timestamp()
+	return LegResult{
+		Provider: leg.Provider, Status: LegFailed, Cap: leg.Cap, CapSource: leg.CapSource, PageSize: leg.PageSize,
+		Translated: leg.Translated, Notes: append([]string(nil), leg.Translated.Notes...),
+		Error: panicProviderError(leg.Provider, recovered), StartedAt: now, FinishedAt: now,
+	}
+}
+
+func cancelledLegResult(leg PlannedLeg, cause error) LegResult {
+	now := timestamp()
+	return LegResult{
+		Provider: leg.Provider, Status: LegCancelled, Cap: leg.Cap, CapSource: leg.CapSource, PageSize: leg.PageSize,
+		Translated: leg.Translated, Notes: append([]string(nil), leg.Translated.Notes...),
+		Error: AsProviderError(leg.Provider, cause), StartedAt: now, FinishedAt: now,
+	}
+}
+
+// cloneProgressRecords deep-copies records for a progress event: metadata
+// maps (outer and inner), author slices and the Year/OpenAccess pointers are
+// cloned so callback mutation cannot reach the records retained for the
+// final Result. Nil fields stay nil.
+func cloneProgressRecords(records []Record) []Record {
+	if records == nil {
+		return nil
+	}
+	cloned := make([]Record, len(records))
+	for index := range records {
+		cloned[index] = records[index]
+		if records[index].Year != nil {
+			year := *records[index].Year
+			cloned[index].Year = &year
+		}
+		if records[index].OpenAccess != nil {
+			openAccess := *records[index].OpenAccess
+			cloned[index].OpenAccess = &openAccess
+		}
+		if records[index].Authors != nil {
+			authors := make([]string, len(records[index].Authors))
+			copy(authors, records[index].Authors)
+			cloned[index].Authors = authors
+		}
+		if records[index].Metadata != nil {
+			metadata := make(map[string]map[string]string, len(records[index].Metadata))
+			for provider, fields := range records[index].Metadata {
+				if fields == nil {
+					metadata[provider] = nil
+					continue
+				}
+				inner := make(map[string]string, len(fields))
+				for key, value := range fields {
+					inner[key] = value
+				}
+				metadata[provider] = inner
+			}
+			cloned[index].Metadata = metadata
+		}
+	}
+	return cloned
+}
+
+// runBudget is the shared per-run record budget. remaining counts slots not
+// yet reserved or committed to an accepted record, outstanding counts slots
+// reserved by in-flight serves, and committed counts slots consumed by
+// accepted records, so remaining+outstanding+committed == total always and
+// the sum of accepted records across legs can never exceed the run cap: a
+// leg reserves slots before each acceptance serve (whether the records come
+// from a fresh fetch or from the leg's oversized-page buffer) and settles
+// the reservation after counting how many records it appended in that
+// serve. Buffered records hold no reservation while waiting, so each
+// accepted record is covered by exactly one granted reservation and
+// TotalLimit stays exact.
+type runBudget struct {
+	mu           sync.Mutex
+	total        int
+	remaining    int
+	outstanding  int
+	committed    int
+	stoppedByCap bool
+	// changed is closed and replaced on every settle, broadcasting a state
+	// change to legs waiting in reserve for slots to free up.
+	changed chan struct{}
+}
+
+func newRunBudget(total int) *runBudget {
+	return &runBudget{total: total, remaining: total, changed: make(chan struct{})}
+}
+
+// reserve takes up to want slots. When every slot is merely in-flight
+// (remaining == 0 but committed < total) it waits for the next settle
+// broadcast or ctx.Done and retries, instead of killing the leg on a
+// transient zero. It returns zero only when the budget is truly spent
+// (committed == total, which also records stoppedByCap for the caller that
+// still wanted records) or when ctx ends the wait.
+func (b *runBudget) reserve(ctx context.Context, want int) int {
 	if want <= 0 {
 		return 0
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.remaining <= 0 {
-		b.exhausted = true
-		return 0
+	for {
+		b.mu.Lock()
+		if b.remaining > 0 {
+			if want > b.remaining {
+				want = b.remaining
+			}
+			b.remaining -= want
+			b.outstanding += want
+			b.mu.Unlock()
+			return want
+		}
+		if b.committed >= b.total {
+			b.stoppedByCap = true
+			b.mu.Unlock()
+			return 0
+		}
+		changed := b.changed
+		b.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return 0
+		}
 	}
-	if want > b.remaining {
-		want = b.remaining
-	}
-	b.remaining -= want
-	return want
 }
 
-func (b *runBudget) release(unused int) {
-	if unused <= 0 {
-		return
-	}
+// settle closes out one reservation: reserved slots are split into the
+// accepted count (committed) and the unused remainder (back to remaining),
+// then waiting legs are woken to retry. Every serve settles exactly once,
+// including fetch-error and cancellation paths, so no slot leaks.
+func (b *runBudget) settle(reserved, accepted int) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.remaining += unused
+	b.outstanding -= reserved
+	b.committed += accepted
+	b.remaining += reserved - accepted
+	close(b.changed)
+	b.changed = make(chan struct{})
+	b.mu.Unlock()
 }
 
+// isExhausted reports the truthful end-of-run state (see
+// Result.BudgetExhausted): the cap was fully committed and at least one leg
+// stopped because it wanted more than the spent budget allowed. It is never
+// latched by a transient all-in-flight zero.
 func (b *runBudget) isExhausted() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.exhausted
+	return b.total > 0 && b.committed >= b.total && b.stoppedByCap
 }
 
-func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, report func(Progress), budget *runBudget) LegResult {
-	result := LegResult{
+func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, report func(Progress), budget *runBudget) (result LegResult) {
+	result = LegResult{
 		Provider: leg.Provider, Cap: leg.Cap, CapSource: leg.CapSource, PageSize: leg.PageSize,
 		Translated: leg.Translated, Notes: append([]string(nil), leg.Translated.Notes...),
 		StartedAt: timestamp(),
@@ -539,10 +918,40 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 	// across all of its serves; no-progress paging (#26) is judged per
 	// fetched batch, once pending drains, not per serve.
 	batchAccepted := 0
+	// outstandingReserve is the current serve's run-budget reservation.
+	// Normal paths clear it at the inline release points below; this
+	// deferred recover releases whatever remains when a panic (in Fetch,
+	// in RetryDelay, or in the progress callback) unwinds the leg, and
+	// converts the panic to LegFailed on this leg with records accepted
+	// so far preserved. Clearing at the release points is what prevents
+	// a double release after a normal release has already happened.
+	outstandingReserve := 0
+	serveStart := 0
+	defer func() {
+		if budget != nil && outstandingReserve > 0 {
+			// Settle the outstanding reservation: records this serve
+			// already accepted (retained on the failed leg) stay charged
+			// against the run budget; the unused part returns.
+			budget.settle(outstandingReserve, len(result.records)-serveStart)
+			outstandingReserve = 0
+		}
+		if recovered := recover(); recovered != nil {
+			result.Status = LegFailed
+			result.Error = panicProviderError(leg.Provider, recovered)
+			result.Fetched = fetched
+			result.ReportedTotal = total
+			result.FinishedAt = timestamp()
+		}
+	}()
 	for {
 		if ctx.Err() != nil {
-			result.Status = LegCancelled
-			result.Error = AsProviderError(leg.Provider, ctx.Err())
+			if engineBoundExceeded(ctx) {
+				result.Notes = appendNote(result.Notes, engineRuntimeBoundNote)
+				result.Status = LegCapped
+			} else {
+				result.Status = LegCancelled
+				result.Error = AsProviderError(leg.Provider, ctx.Err())
+			}
 			break
 		}
 		size := leg.PageSize
@@ -555,10 +964,22 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			if legRemaining := leg.Cap - fetched; legRemaining < want {
 				want = legRemaining
 			}
-			reserve = budget.reserve(want)
+			reserve = budget.reserve(ctx, want)
+			outstandingReserve = reserve
+			serveStart = len(result.records)
 			if reserve == 0 && want > 0 {
-				result.Notes = appendNote(result.Notes, "run record budget exhausted; leg stopped")
-				result.Status = LegCapped
+				switch {
+				case engineBoundExceeded(ctx):
+					result.Notes = appendNote(result.Notes, engineRuntimeBoundNote)
+					result.Status = LegCapped
+				case ctx.Err() != nil:
+					result.Status = LegCancelled
+					result.Error = AsProviderError(leg.Provider, ctx.Err())
+				default:
+					// Zero with a live ctx means the cap is truly spent.
+					result.Notes = appendNote(result.Notes, "run record budget exhausted; leg stopped")
+					result.Status = LegCapped
+				}
 				break
 			}
 			if reserve > 0 {
@@ -569,14 +990,19 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			fetchedBatch, err := e.fetch(ctx, provider, leg.Translated, cursor, size)
 			if err != nil {
 				if budget != nil {
-					budget.release(reserve)
+					budget.settle(reserve, 0)
+					outstandingReserve = 0
 				}
-				failure := AsProviderError(leg.Provider, err)
-				result.Error = failure
-				if ctx.Err() != nil {
-					result.Status = LegCancelled
+				if engineBoundExceeded(ctx) {
+					result.Notes = appendNote(result.Notes, engineRuntimeBoundNote)
+					result.Status = LegCapped
 				} else {
-					result.Status = LegFailed
+					result.Error = AsProviderError(leg.Provider, err)
+					if ctx.Err() != nil {
+						result.Status = LegCancelled
+					} else {
+						result.Status = LegFailed
+					}
 				}
 				break
 			}
@@ -602,6 +1028,10 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			}
 			record := pending[consumed]
 			consumed++
+			// Sanitize before the identifier checks so a ProviderID that
+			// is only controls/whitespace is dropped as identifier-less
+			// and dedupe keys on the stored identity.
+			record = sanitizeRecordFields(record)
 			if record.Provider == "" {
 				record.Provider = leg.Provider
 			}
@@ -615,18 +1045,37 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 				continue
 			}
 			seenIDs[identity] = true
-			record.Metadata = sanitizeMetadata(record.Metadata)
+			if truncateRecordForSize(&record) {
+				result.Notes = appendNote(result.Notes, truncatedRecordNote)
+			}
 			result.records = append(result.records, record)
 			fetched++
 		}
 		pending = pending[consumed:]
 		if budget != nil {
-			budget.release(reserve - (len(result.records) - start))
+			budget.settle(reserve, len(result.records)-start)
+			outstandingReserve = 0
 		}
 		if len(result.records) > start {
 			report(Progress{Event: ProgressPage, Provider: leg.Provider, Records: append([]Record(nil), result.records[start:]...), Fetched: fetched})
 		}
 		batchAccepted += len(result.records) - start
+		// Cancellation precedence: recheck ctx after acceptance (and after
+		// reporting above), before every terminal classification below
+		// (pending-at-cap, complete, empty page, repeated/seen cursor,
+		// no-progress, cap, page bound). If ctx is already done, the leg
+		// is cancelled with its records retained, even when this serve
+		// would otherwise have completed or capped it; the loop-top ctx
+		// check likewise precedes budget reservation, so cancellation
+		// wins over a budget-exhaustion stop when both would fire. The
+		// exception is engine runtime-bound expiry: that is not a caller
+		// cancellation, so those legs fall through to the capped
+		// classifications (or the loop-top runtime-bound stop) instead.
+		if ctx.Err() != nil && !engineBoundExceeded(ctx) {
+			result.Status = LegCancelled
+			result.Error = AsProviderError(leg.Provider, ctx.Err())
+			break
+		}
 		if len(pending) > 0 {
 			// Records from this batch remain buffered; serve them next
 			// without advancing the cursor or fetching again. Reaching the
@@ -863,8 +1312,18 @@ func planDigest(plan Plan) string {
 	return digest(raw)
 }
 
+// maxNoteRunes bounds a single leg/citation note. Notes are cleaned like
+// error messages (whitespace collapsed, C0/DEL/bidi controls stripped) and
+// then truncated to this length. The note count is intentionally not capped
+// here: producers bound how many notes they generate, and a count cap belongs
+// with the run-size budgets rather than this content hygiene.
+const maxNoteRunes = 500
+
 func appendNote(notes []string, note string) []string {
-	note = strings.TrimSpace(note)
+	note = cleanRecordText(note)
+	if utf8.RuneCountInString(note) > maxNoteRunes {
+		note = strings.TrimSpace(string([]rune(note)[:maxNoteRunes]))
+	}
 	if note == "" {
 		return notes
 	}
@@ -899,15 +1358,82 @@ const (
 	maxMetadataValueRunes      = 200
 )
 
+// Retained-size caps enforced by truncateRecordForSize on acceptance. The
+// run/record caps bound counts, not bytes, so one fat record per slot could
+// otherwise retain unbounded memory across a whole run. These bounds are
+// generous for legitimate records (real titles, venues, types, URLs, DOIs
+// and provider identifiers are far shorter; abstracts of 64K runes far
+// exceed ordinary papers) while keeping the worst retained record bounded.
+// Oversized values are truncated on rune boundaries, never dropped.
+const (
+	maxRecordTitleRunes      = 2000
+	maxRecordAbstractRunes   = 65536
+	maxRecordVenueRunes      = 2000
+	maxRecordTypeRunes       = 2000
+	maxRecordURLRunes        = 2000
+	maxRecordDOIRunes        = 2000
+	maxRecordProviderIDRunes = 2000
+	maxRecordAuthors         = 200
+	maxRecordAuthorNameRunes = 500
+	truncatedRecordNote      = "truncated oversized record fields to the engine size caps"
+)
+
+// truncateRunes returns the longest prefix of value with at most limit
+// runes, cutting only on rune boundaries.
+func truncateRunes(value string, limit int) string {
+	if utf8.RuneCountInString(value) <= limit {
+		return value
+	}
+	count := 0
+	for index := range value {
+		if count == limit {
+			return value[:index]
+		}
+		count++
+	}
+	return value
+}
+
+// truncateRecordForSize applies the retained-size caps above in place and
+// reports whether anything was truncated. It changes size only: content
+// cleaning (controls, URL schemes, whitespace) belongs to sanitization,
+// not here.
+func truncateRecordForSize(record *Record) bool {
+	truncated := false
+	apply := func(field *string, limit int) {
+		if cut := truncateRunes(*field, limit); cut != *field {
+			*field = cut
+			truncated = true
+		}
+	}
+	apply(&record.Title, maxRecordTitleRunes)
+	apply(&record.Abstract, maxRecordAbstractRunes)
+	apply(&record.Venue, maxRecordVenueRunes)
+	apply(&record.Type, maxRecordTypeRunes)
+	apply(&record.URL, maxRecordURLRunes)
+	apply(&record.DOI, maxRecordDOIRunes)
+	apply(&record.ProviderID, maxRecordProviderIDRunes)
+	if len(record.Authors) > maxRecordAuthors {
+		record.Authors = record.Authors[:maxRecordAuthors]
+		truncated = true
+	}
+	for index := range record.Authors {
+		apply(&record.Authors[index], maxRecordAuthorNameRunes)
+	}
+	return truncated
+}
+
 type trimmedKey struct{ key, raw string }
 
 // metadataKeys returns the map keys trimmed, empties dropped, sorted by
 // trimmed key (raw key breaks ties between keys that trim to the same
-// string) so excess dropping in sanitizeMetadata is deterministic.
+// string) so excess dropping in sanitizeMetadata is deterministic. C0/DEL
+// and bidi controls are stripped from the trimmed key as well, so a key
+// that becomes empty that way is dropped.
 func metadataKeys[V any](values map[string]V) []trimmedKey {
 	keys := make([]trimmedKey, 0, len(values))
 	for raw := range values {
-		if key := strings.TrimSpace(raw); key != "" {
+		if key := stripControlAndBidiRunes(strings.TrimSpace(raw)); key != "" {
 			keys = append(keys, trimmedKey{key: key, raw: raw})
 		}
 	}
@@ -918,6 +1444,24 @@ func metadataKeys[V any](values map[string]V) []trimmedKey {
 		return keys[i].raw < keys[j].raw
 	})
 	return keys
+}
+
+// SanitizeMetadata builds a NEW bounded copy of adapter-supplied metadata:
+// at most maxMetadataProviders providers and maxMetadataKeysPerProvider
+// fields per provider are kept (excess dropped deterministically by sorted
+// key), keys are trimmed, values have whitespace collapsed to single
+// spaces and C0/DEL/bidi controls stripped, and values are truncated to
+// maxMetadataValueRunes. Providers or fields that contribute nothing do
+// not consume the bounds. Sanitizing never fails, and an empty result is
+// nil so the omitempty JSON field disappears.
+//
+// The engine applies these bounds on record acceptance (search runs and
+// Resolve) through sanitizeRecordFields. Adapters and direct callers that
+// build records outside engine acceptance — notably CitationPage paths,
+// which no engine run executes — should pass Metadata through this
+// function themselves so the documented bounds hold on those paths too.
+func SanitizeMetadata(metadata map[string]map[string]string) map[string]map[string]string {
+	return sanitizeMetadata(metadata)
 }
 
 // sanitizeMetadata builds a NEW bounded copy of adapter-supplied metadata:
@@ -947,7 +1491,7 @@ func sanitizeMetadata(metadata map[string]map[string]string) map[string]map[stri
 			if _, seen := inner[field.key]; seen {
 				continue
 			}
-			value := strings.Join(strings.Fields(metadata[provider.raw][field.raw]), " ")
+			value := cleanRecordText(metadata[provider.raw][field.raw])
 			if value == "" {
 				continue
 			}
@@ -971,4 +1515,106 @@ func sanitizeMetadata(metadata map[string]map[string]string) map[string]map[stri
 
 func timestamp() string {
 	return time.Now().UTC().Format(time.RFC3339Nano)
+}
+
+// stripControlAndBidiRunes removes C0 controls (< 0x20), DEL (0x7f) and the
+// bidi override/isolate controls U+202A–U+202E and U+2066–U+2069 from s.
+// Other characters, including ordinary letters from every script, pass
+// through unchanged.
+func stripControlAndBidiRunes(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// cleanRecordText collapses whitespace to single spaces (dropping leading
+// and trailing whitespace), then strips any remaining C0/DEL/bidi controls
+// and collapses again, since stripping a control that stood between
+// spaces would otherwise leave a double space.
+func cleanRecordText(s string) string {
+	collapsed := strings.Join(strings.Fields(s), " ")
+	return strings.Join(strings.Fields(stripControlAndBidiRunes(collapsed)), " ")
+}
+
+// sanitizeRecordFields applies content hygiene to one record being accepted
+// by the engine: Title, Abstract, Venue, Type, DOI and each Authors entry
+// have whitespace collapsed and C0/DEL/bidi controls stripped; URL goes
+// through the http/https scheme allowlist in sanitizeRecordURL; Metadata
+// is bounded by SanitizeMetadata. Length caps on the fields themselves are
+// a separate budget concern and are not applied here.
+//
+// ProviderID is treated more narrowly — trimmed and stripped of controls
+// only, with no other alteration (no case folding, no internal-whitespace
+// collapsing, no prefix handling). ProviderID is an opaque identity:
+// run-level deduplication keys on Provider + ":" + ProviderID, so any
+// stronger normalization could merge distinct provider identities or split
+// one identity across spellings, corrupting duplicate evidence. Trimming
+// and control stripping only remove characters that cannot be part of a
+// usable identity.
+func sanitizeRecordFields(record Record) Record {
+	record.Title = cleanRecordText(record.Title)
+	record.Abstract = cleanRecordText(record.Abstract)
+	record.Venue = cleanRecordText(record.Venue)
+	record.Type = cleanRecordText(record.Type)
+	record.DOI = cleanRecordText(record.DOI)
+	record.ProviderID = stripControlAndBidiRunes(strings.TrimSpace(record.ProviderID))
+	record.URL = sanitizeRecordURL(record.URL)
+	if record.Authors != nil {
+		authors := make([]string, 0, len(record.Authors))
+		for _, author := range record.Authors {
+			if cleaned := cleanRecordText(author); cleaned != "" {
+				authors = append(authors, cleaned)
+			}
+		}
+		record.Authors = authors
+	}
+	record.Metadata = SanitizeMetadata(record.Metadata)
+	return record
+}
+
+// sanitizeRecordURL cleans raw like the other record fields, then enforces
+// the http/https scheme allowlist: a non-empty URL whose parsed scheme is
+// not http or https (including a scheme-less value) is cleared to "" while
+// the record itself is kept, as is an unparseable value carrying a
+// scheme-like prefix (for example "javascript:..." with bytes url.Parse
+// rejects). An unparseable value with no scheme-like prefix is kept as
+// cleaned; it carries no scheme a consumer could act on.
+func sanitizeRecordURL(raw string) string {
+	cleaned := cleanRecordText(raw)
+	if cleaned == "" {
+		return ""
+	}
+	parsed, err := url.Parse(cleaned)
+	if err != nil {
+		if hasSchemeLikePrefix(cleaned) {
+			return ""
+		}
+		return cleaned
+	}
+	if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
+		return ""
+	}
+	return cleaned
+}
+
+// hasSchemeLikePrefix reports whether value begins with a URI scheme
+// (a letter followed by letters, digits, '+', '-' or '.') immediately
+// followed by ':'.
+func hasSchemeLikePrefix(value string) bool {
+	colon := strings.Index(value, ":")
+	if colon <= 0 {
+		return false
+	}
+	for i, r := range value[:colon] {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+		case i > 0 && (r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.'):
+		default:
+			return false
+		}
+	}
+	return true
 }

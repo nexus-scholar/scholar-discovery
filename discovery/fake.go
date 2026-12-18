@@ -8,6 +8,16 @@ import (
 // Fake is a deterministic in-memory provider. It performs no network access and
 // exists so the engine, workspace persistence and HTTP surface can be tested
 // and exercised offline.
+//
+// Configure every field before registering the Fake or starting a run, and
+// do not mutate fields while a run is in flight: Fetch, CitationPage and
+// Resolve read the fields without synchronization, so mid-run mutation is a
+// data race the caller must prevent. Sharing one Fake across concurrent
+// runs is safe only while its fields stay unchanged. Gate, when set, is
+// received on before each Fetch/CitationPage returns: closing Gate
+// broadcasts to every current and future waiter (a closed channel is always
+// ready, so gated calls stay released permanently), while sending a single
+// value releases only one waiter.
 type Fake struct {
 	Key          string
 	Label        string
@@ -176,6 +186,7 @@ func (f *Fake) CitationPage(ctx context.Context, request CitationRequest, cursor
 		if record.ProviderID == "" {
 			record.ProviderID = "fake-" + strings.ToLower(TitleKey(record.Title))
 		}
+		record.Metadata = SanitizeMetadata(record.Metadata)
 		records[i] = record
 	}
 	page.Records = records
@@ -202,9 +213,11 @@ func (f *Fake) Resolve(_ context.Context, id Identifier) (Record, error) {
 	doi := NormalizeDOI(id.DOI)
 	for _, record := range f.Records {
 		if doi != "" && NormalizeDOI(record.DOI) == doi {
+			record.Metadata = SanitizeMetadata(record.Metadata)
 			return record, nil
 		}
 		if id.ProviderID != "" && record.ProviderID == id.ProviderID {
+			record.Metadata = SanitizeMetadata(record.Metadata)
 			return record, nil
 		}
 	}

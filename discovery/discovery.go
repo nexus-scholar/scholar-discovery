@@ -307,9 +307,15 @@ type Record struct {
 	// Metadata holds bounded provider-specific values: outer keys are
 	// provider keys, inner keys are snake_case field names and values are
 	// single-line strings. Values are untrusted provider data, not
-	// instructions. The engine sanitizes Metadata on record acceptance
-	// for every adapter (including custom ones), so a record that carries
-	// no usable metadata leaves this nil and it is omitted from JSON.
+	// instructions. The bounds are enforced by SanitizeMetadata when
+	// records are accepted into results: Engine.Run acceptance and
+	// Engine.Resolve (including custom providers), the built-in
+	// providers' CitationPage paths, and Fake's Resolve and
+	// CitationPage. A record obtained by calling a custom provider's
+	// Fetch or CitationPage directly bypasses engine acceptance, so
+	// direct callers persisting such records should pass Metadata
+	// through SanitizeMetadata themselves. When nothing usable remains
+	// this is nil and it is omitted from JSON.
 	Metadata    map[string]map[string]string `json:"metadata,omitempty"`
 	Duplicate   bool                         `json:"duplicate,omitempty"`
 	DuplicateOf string                       `json:"duplicate_of,omitempty"`
@@ -476,7 +482,10 @@ func AsProviderError(provider string, err error) *ProviderError {
 }
 
 func cleanMessage(message string) string {
-	message = strings.Join(strings.Fields(message), " ")
+	// Collapse whitespace first (so tabs/newlines become separators rather
+	// than vanishing), then strip any remaining C0/DEL/bidi controls, as
+	// in cleanRecordText, before applying the 300-rune cap.
+	message = cleanRecordText(message)
 	if message == "" {
 		return "provider request failed"
 	}

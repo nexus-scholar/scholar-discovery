@@ -34,6 +34,17 @@ const (
 	// maxRecords is the record budget one Fetch can cover. The engine uses it
 	// as this adapter's honest ceiling rather than claiming the archive size.
 	maxRecords = pageBudget * recordsPerPage
+	// maxScannedOffset is the absolute per-leg scanned-offset ceiling: once
+	// a Fetch's cursor reaches it, paging stops at the adapter cap (the
+	// arXiv maxQueryResults pattern) instead of returning HasMore forever.
+	// The engine re-Fetches as matches trickle in, so the per-Fetch
+	// pageBudget alone would let a sparse query scan a whole unbounded
+	// window (2013-2100) request by request. 10000 scanned entries is ~11x
+	// one Fetch's 900-entry scan budget and ~333 upstream requests worst
+	// case per leg, yet generous against this adapter's 900-record cap:
+	// matches beyond the first 10000 window entries were never reachable
+	// within a bounded local-filter scan anyway.
+	maxScannedOffset = 10000
 	// dateLayout is the API's interval date format.
 	dateLayout = "2006-01-02"
 )
@@ -57,7 +68,10 @@ const (
 )
 
 type Config struct {
-	Enabled    bool
+	Enabled bool
+	// BaseURL is the API root. A trailing slash is removed and a cleartext
+	// http URL is upgraded to https except for loopback hosts (see
+	// httpx.NormalizeBaseURL).
 	BaseURL    string
 	HTTPClient *http.Client
 }
@@ -68,7 +82,7 @@ func New(config Config) *Provider {
 	if config.BaseURL == "" {
 		config.BaseURL = "https://api.biorxiv.org"
 	}
-	config.BaseURL = strings.TrimRight(config.BaseURL, "/")
+	config.BaseURL = httpx.NormalizeBaseURL(config.BaseURL)
 	if config.HTTPClient == nil {
 		config.HTTPClient = &http.Client{Timeout: 20 * time.Second}
 	}
@@ -220,6 +234,11 @@ func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQue
 		batch.Warnings = append(batch.Warnings, "the requested year range ends before bioRxiv's archive begins ("+archiveStart[:4]+"); nothing was scanned")
 		return batch, nil
 	}
+	if offset >= maxScannedOffset {
+		batch.Next = discovery.Cursor{Offset: offset}
+		batch.Warnings = append(batch.Warnings, scannedOffsetCeilingWarning())
+		return batch, nil
+	}
 	var windowTotal *int
 	shortPageWarned := false
 	for pages := 0; pages < pageBudget; pages++ {
@@ -257,6 +276,10 @@ func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQue
 			if len(batch.Records) >= pageSize {
 				offset += consumed
 				batch.Next = discovery.Cursor{Offset: offset}
+				if offset >= maxScannedOffset {
+					batch.Warnings = append(batch.Warnings, scannedOffsetCeilingWarning())
+					return batch, nil
+				}
 				batch.HasMore = pagingMore(total, offset, len(collection), consumed)
 				if batch.HasMore && total != nil {
 					batch.Warnings = append(batch.Warnings, windowTotalWarning(*total))
@@ -267,6 +290,11 @@ func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQue
 		offset += len(collection)
 		if windowExhausted(total, offset, len(collection)) {
 			batch.Next = discovery.Cursor{Offset: offset}
+			return batch, nil
+		}
+		if offset >= maxScannedOffset {
+			batch.Next = discovery.Cursor{Offset: offset}
+			batch.Warnings = append(batch.Warnings, scannedOffsetCeilingWarning())
 			return batch, nil
 		}
 	}
@@ -345,6 +373,10 @@ func (e detailsEnvelope) total() *int {
 	}
 	total := e.Messages[0].Total.value
 	return &total
+}
+
+func scannedOffsetCeilingWarning() string {
+	return fmt.Sprintf("bioRxiv scan stopped at the %d-entry scanned-offset ceiling; paging stopped at the adapter cap", maxScannedOffset)
 }
 
 func windowTotalWarning(total int) string {
@@ -491,8 +523,18 @@ func versionNumber(raw string) int {
 
 func escapeDOI(doi string) string {
 	segments := strings.Split(doi, "/")
-	for index := range segments {
-		segments[index] = url.PathEscape(segments[index])
+	for index, segment := range segments {
+		// PathEscape leaves "." and ".." intact, which would let a
+		// crafted DOI walk the request path to a different endpoint on
+		// the same host; encode the raw dot segments explicitly.
+		switch segment {
+		case ".":
+			segments[index] = "%2E"
+		case "..":
+			segments[index] = "%2E%2E"
+		default:
+			segments[index] = url.PathEscape(segment)
+		}
 	}
 	return strings.Join(segments, "/")
 }
@@ -718,8 +760,18 @@ func decode(translated discovery.TranslatedQuery) (matchPlan, string, string, er
 	return plan, from, to, nil
 }
 
+// collapse collapses whitespace and strips any remaining C0/DEL/bidi
+// controls, so fields built directly for Fetch/Resolve callers are clean
+// even without engine acceptance.
 func collapse(value string) string {
-	return strings.Join(strings.Fields(value), " ")
+	cleaned := strings.Join(strings.Fields(value), " ")
+	cleaned = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
+			return -1
+		}
+		return r
+	}, cleaned)
+	return strings.Join(strings.Fields(cleaned), " ")
 }
 
 func shorten(value string, limit int) string {
