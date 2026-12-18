@@ -1,6 +1,10 @@
 // Package httpx holds the shared, bounded JSON transport used by provider
 // adapters. It maps HTTP outcomes to typed provider failures without exposing
 // response bodies, request URLs or credentials.
+//
+// This package is supported public API for custom provider authors (the
+// same transport the built-in adapters use); its signatures are part of the
+// module's compatibility surface.
 package httpx
 
 import (

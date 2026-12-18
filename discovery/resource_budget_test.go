@@ -297,9 +297,15 @@ func TestRunBudgetReserveWaitsAndSettlesExactly(t *testing.T) {
 		t.Fatal("exhausted latched by natural saturation with no leg stopped by the cap")
 	}
 	// Now a leg still wanting records is turned away: that is exhaustion.
+	// reserve alone no longer latches it (ctx-ended classifications must
+	// not flip the flag) — runLeg's cap-stop classification marks it.
 	if got := budget.reserve(ctx, 1); got != 0 {
 		t.Fatalf("reserve past the spent cap = %d, want 0", got)
 	}
+	if budget.isExhausted() {
+		t.Fatal("exhausted latched by reserve alone, before cap-stop classification")
+	}
+	budget.markStoppedByCap()
 	if !budget.isExhausted() {
 		t.Fatal("exhausted = false after a leg was stopped by the spent cap")
 	}
@@ -591,6 +597,65 @@ func TestResolveTruncatesOversizedRecordFields(t *testing.T) {
 	}
 	if got := utf8.RuneCountInString(resolved.Abstract); got != maxRecordAbstractRunes {
 		t.Fatalf("resolved abstract runes = %d, want %d", got, maxRecordAbstractRunes)
+	}
+}
+
+// ProviderIDs differing only beyond the truncation cap collapse to one
+// retained record: dedupe keys on the stored (truncated) identity. (#45)
+func TestRunDedupesProviderIDsAfterTruncation(t *testing.T) {
+	prefix := strings.Repeat("a", maxRecordProviderIDRunes)
+	provider := testProvider("open", Capabilities{MaxPageSize: 100, MaxRecords: 100},
+		Batch{Records: []Record{
+			{ProviderID: prefix + "-1", Title: "One"},
+			{ProviderID: prefix + "-2", Title: "Two"},
+			{ProviderID: prefix + "-1", Title: "One again"},
+		}, Total: intPointer(3)})
+	engine := testEngine(provider)
+	plan, err := engine.Plan(Request{Purpose: PurposeHarvest, Query: testQuery(), Limit: 10, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := engine.Run(context.Background(), plan)
+	if len(result.Records) != 1 {
+		t.Fatalf("accepted = %d, want 1 (post-truncation duplicates dropped): %+v", len(result.Records), result.Records)
+	}
+	if got := utf8.RuneCountInString(result.Records[0].ProviderID); got != maxRecordProviderIDRunes {
+		t.Fatalf("retained ProviderID runes = %d, want %d", got, maxRecordProviderIDRunes)
+	}
+}
+
+// reserve() alone must never latch exhaustion: only the runLeg cap-stop
+// classification marks it (ctx-ended legs must not flip the flag). (#45)
+func TestRunBudgetExhaustedOnlyWhenMarked(t *testing.T) {
+	budget := newRunBudget(2)
+	reserved := budget.reserve(context.Background(), 2)
+	if reserved != 2 {
+		t.Fatalf("reserve = %d, want 2", reserved)
+	}
+	budget.settle(2, 2)
+	if got := budget.reserve(context.Background(), 1); got != 0 {
+		t.Fatalf("reserve at cap = %d, want 0", got)
+	}
+	if budget.isExhausted() {
+		t.Fatal("exhausted latched by reserve alone, before any cap-stop classification")
+	}
+	budget.markStoppedByCap()
+	if !budget.isExhausted() {
+		t.Fatal("exhausted = false after markStoppedByCap at committed cap")
+	}
+}
+
+// A nil context is a caller error by convention, but Run must not panic on
+// it (runtime derivation treats it as Background). (#45)
+func TestRunWithNilContextDoesNotPanic(t *testing.T) {
+	engine := testEngine(NewFake(Record{ProviderID: "n1", Title: "NilCtx"}))
+	plan, err := engine.Plan(Request{Purpose: PurposeHarvest, Query: testQuery(), Limit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := engine.Run(nil, plan)
+	if result.Status != RunSucceeded || len(result.Records) != 1 {
+		t.Fatalf("nil-ctx run = status %q records %d, want succeeded/1", result.Status, len(result.Records))
 	}
 }
 

@@ -38,6 +38,10 @@ type PlannedLeg struct {
 	Translated TranslatedQuery `json:"translated"`
 }
 
+// Plan is the persisted, replayable form of a Request. JSON null-vs-empty:
+// Plan() always emits non-null Legs/Warnings slices, but a hand-built or
+// error-returned Plan may carry nulls — consumers must treat null as empty
+// for Legs, Warnings, Translated.Params/Applied, and Record.Authors.
 type Plan struct {
 	Purpose   string       `json:"purpose"`
 	Query     Query        `json:"query"`
@@ -168,6 +172,9 @@ func (e *Engine) runtimeBound(ctx context.Context) time.Duration {
 // distinguishable via context.Cause from caller cancellation/deadlines,
 // which propagate as their own cause.
 func (e *Engine) runtimeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	derived, cancel := context.WithCancelCause(ctx)
 	bound := e.runtimeBound(ctx)
 	if bound <= 0 {
@@ -553,6 +560,9 @@ type Progress struct {
 // budget reservation, so cancellation also wins over a budget-exhaustion
 // stop when both would fire. A nil callback behaves exactly like Run.
 func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(Progress)) Result {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	plan, validationPanics := e.revalidatePlanForRun(plan)
 	callerCtx := ctx
 	ctx, cancelRun := e.runtimeContext(ctx)
@@ -715,14 +725,17 @@ func (e *Engine) revalidatePlanForRun(plan Plan) (Plan, map[int]any) {
 		if provider, ok := e.lookupProvider(leg.Provider); ok {
 			descriptor, recovered := describeRecovered(provider)
 			if recovered != nil {
+				// Fall through with the default legitMax/maxPageSize so the
+				// effective plan still carries clamped values; the leg
+				// itself fails from the panics map without launching.
 				panics[index] = recovered
-				continue
-			}
-			if max := descriptor.Capabilities.MaxPageSize; max > 0 {
-				maxPageSize = max
-			}
-			if max := descriptor.Capabilities.MaxRecords; max > 0 && max < legitMax {
-				legitMax, legitSource = max, CapSourceProviderCeiling
+			} else {
+				if max := descriptor.Capabilities.MaxPageSize; max > 0 {
+					maxPageSize = max
+				}
+				if max := descriptor.Capabilities.MaxRecords; max > 0 && max < legitMax {
+					legitMax, legitSource = max, CapSourceProviderCeiling
+				}
 			}
 		}
 		if leg.Cap <= 0 {
@@ -891,7 +904,10 @@ func (b *runBudget) reserve(ctx context.Context, want int) int {
 			return want
 		}
 		if b.committed >= b.total {
-			b.stoppedByCap = true
+			// Deliberately do not latch stoppedByCap here: the caller may
+			// still classify this stop as caller/engine ctx ending (which
+			// wins), and BudgetExhausted must only reflect a leg actually
+			// stopped by the spent cap (see markStoppedByCap).
 			b.mu.Unlock()
 			return 0
 		}
@@ -903,6 +919,15 @@ func (b *runBudget) reserve(ctx context.Context, want int) int {
 			return 0
 		}
 	}
+}
+
+// markStoppedByCap records that a leg stopped because the run cap was
+// already fully committed. Called by runLeg only on the live-ctx reserve
+// path, so ctx-ended legs never flip BudgetExhausted.
+func (b *runBudget) markStoppedByCap() {
+	b.mu.Lock()
+	b.stoppedByCap = true
+	b.mu.Unlock()
 }
 
 // settle closes out one reservation: reserved slots are split into the
@@ -1038,6 +1063,7 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 					result.Error = AsProviderError(leg.Provider, ctx.Err())
 				default:
 					// Zero with a live ctx means the cap is truly spent.
+					budget.markStoppedByCap()
 					result.Notes = appendNote(result.Notes, "run record budget exhausted; leg stopped")
 					result.Status = LegCapped
 				}
@@ -1100,15 +1126,18 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 				result.Notes = appendNote(result.Notes, "dropped a record without a stable provider identifier")
 				continue
 			}
+			// Truncate before dedupe so identity is computed on the stored
+			// (truncated) ProviderID: two IDs differing only beyond the cap
+			// correctly collapse to one retained record.
+			if truncateRecordForSize(&record) {
+				result.Notes = appendNote(result.Notes, truncatedRecordNote)
+			}
 			identity := record.Provider + ":" + record.ProviderID
 			if seenIDs[identity] {
 				result.Notes = appendNote(result.Notes, "dropped a provider record repeated across pages")
 				continue
 			}
 			seenIDs[identity] = true
-			if truncateRecordForSize(&record) {
-				result.Notes = appendNote(result.Notes, truncatedRecordNote)
-			}
 			result.records = append(result.records, record)
 			fetched++
 		}
