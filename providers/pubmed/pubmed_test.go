@@ -673,6 +673,191 @@ func TestDescriptorDeclaresHonestCapabilities(t *testing.T) {
 	}
 }
 
+func TestTranslateTypesMappedToPublicationTypes(t *testing.T) {
+	provider := New(Config{Enabled: true})
+	for _, tc := range []struct {
+		name  string
+		types []string
+		want  string
+	}{
+		{"article", []string{"article"}, `"Journal Article"[pt]`},
+		{"dataset", []string{"dataset"}, `"Dataset"[pt]`},
+		{"preprint", []string{"preprint"}, `"Preprint"[pt]`},
+		{"review", []string{"review"}, `"Review"[pt]`},
+		{"article and review", []string{"article", "review"}, `("Journal Article"[pt] OR "Review"[pt])`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			translated, err := provider.Translate(discovery.Query{
+				Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+				Types:    tc.types,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !contains(translated.Applied, "types") || contains(translated.Unapplied, "types") {
+				t.Fatalf("types not reported applied: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+			}
+			if !strings.Contains(translated.Query, tc.want) {
+				t.Fatalf("executed query %q lacks %q", translated.Query, tc.want)
+			}
+			if !hasNote(translated.Notes, "publication type") {
+				t.Fatalf("publication-type mapping note missing: %+v", translated.Notes)
+			}
+			if paramsOf(translated)["term"] != translated.Query {
+				t.Fatalf("term param does not carry the executed query: %+v", translated.Params)
+			}
+		})
+	}
+}
+
+func TestTranslateTypesUnmappableTokenUnappliesWholeDimension(t *testing.T) {
+	provider := New(Config{Enabled: true})
+	for _, types := range [][]string{{"book"}, {"dissertation"}, {"article", "book"}, {"review", "dissertation"}} {
+		translated, err := provider.Translate(discovery.Query{
+			Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+			Types:    types,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if contains(translated.Applied, "types") || !contains(translated.Unapplied, "types") {
+			t.Fatalf("types=%v not reported unapplied: applied=%v unapplied=%v", types, translated.Applied, translated.Unapplied)
+		}
+		if strings.Contains(translated.Query, "[pt]") {
+			t.Fatalf("types=%v sent a partial [pt] filter: %q", types, translated.Query)
+		}
+		if !hasNote(translated.Notes, "no partial publication-type filter") {
+			t.Fatalf("types=%v lacked the no-partial-filter note: %+v", types, translated.Notes)
+		}
+	}
+	// An absent types request is reported in neither list and adds no [pt].
+	translated, err := provider.Translate(discovery.Query{Concepts: []discovery.Concept{{Terms: []string{"weed"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(translated.Applied, "types") || contains(translated.Unapplied, "types") || strings.Contains(translated.Query, "[pt]") {
+		t.Fatalf("absent types was reported or filtered: applied=%v unapplied=%v query=%q", translated.Applied, translated.Unapplied, translated.Query)
+	}
+}
+
+func TestTranslateSortNewestMostCitedAndRelevance(t *testing.T) {
+	provider := New(Config{Enabled: true})
+	translated, err := provider.Translate(discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+		Sort:     "newest",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(translated.Applied, "sort") || contains(translated.Unapplied, "sort") {
+		t.Fatalf("newest not reported applied: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+	}
+	if paramsOf(translated)["sort"] != "pub_date" {
+		t.Fatalf("newest sort param = %+v", translated.Params)
+	}
+	if !hasNote(translated.Notes, "pub_date") || !hasNote(translated.Notes, "descending") {
+		t.Fatalf("newest sort note missing: %+v", translated.Notes)
+	}
+
+	translated, err = provider.Translate(discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+		Sort:     "most_cited",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(translated.Applied, "sort") || !contains(translated.Unapplied, "sort") {
+		t.Fatalf("most_cited not reported unapplied: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+	}
+	if _, sent := paramsOf(translated)["sort"]; sent {
+		t.Fatalf("most_cited sent a sort parameter: %+v", translated.Params)
+	}
+	if !hasNote(translated.Notes, "citation") {
+		t.Fatalf("most_cited note missing: %+v", translated.Notes)
+	}
+
+	// Relevance sends no sort parameter and is claimed in neither list.
+	translated, err = provider.Translate(discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+		Sort:     "relevance",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(translated.Applied, "sort") || contains(translated.Unapplied, "sort") {
+		t.Fatalf("relevance was claimed: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+	}
+	if _, sent := paramsOf(translated)["sort"]; sent {
+		t.Fatalf("relevance sent a sort parameter: %+v", translated.Params)
+	}
+	if !hasNote(translated.Notes, "relevance") {
+		t.Fatalf("relevance note missing: %+v", translated.Notes)
+	}
+}
+
+func TestFetchSendsSortAndPublicationTypeTerm(t *testing.T) {
+	var searchSeen url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/esearch.fcgi":
+			searchSeen = r.URL.Query()
+			_, _ = w.Write([]byte(searchFixture))
+		case "/efetch.fcgi":
+			_, _ = w.Write([]byte(detailsFixture))
+		}
+	}))
+	defer server.Close()
+	provider := New(Config{Enabled: true, BaseURL: server.URL})
+	translated, err := provider.Translate(discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+		Types:    []string{"review"}, Sort: "newest",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.Fetch(context.Background(), translated, discovery.Cursor{}, 10); err != nil {
+		t.Fatal(err)
+	}
+	if searchSeen.Get("sort") != "pub_date" {
+		t.Fatalf("ESearch sort = %q, params %v", searchSeen.Get("sort"), searchSeen)
+	}
+	if !strings.Contains(searchSeen.Get("term"), `"Review"[pt]`) {
+		t.Fatalf("ESearch term = %q, want a Review [pt] clause", searchSeen.Get("term"))
+	}
+	if searchSeen.Get("term") != translated.Query {
+		t.Fatalf("ESearch term %q does not execute the translated query %q", searchSeen.Get("term"), translated.Query)
+	}
+}
+
+func TestFetchOmitsSortWhenTranslationCarriesNone(t *testing.T) {
+	var searchSeen url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/esearch.fcgi":
+			searchSeen = r.URL.Query()
+			_, _ = w.Write([]byte(searchFixture))
+		case "/efetch.fcgi":
+			_, _ = w.Write([]byte(detailsFixture))
+		}
+	}))
+	defer server.Close()
+	provider := New(Config{Enabled: true, BaseURL: server.URL})
+	// most_cited is unapplied at Translate, so Fetch must send no sort.
+	translated, err := provider.Translate(discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+		Sort:     "most_cited",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.Fetch(context.Background(), translated, discovery.Cursor{}, 10); err != nil {
+		t.Fatal(err)
+	}
+	if searchSeen.Has("sort") {
+		t.Fatalf("ESearch sent sort %q for an unapplied sort: %v", searchSeen.Get("sort"), searchSeen)
+	}
+}
+
 func paramsOf(translated discovery.TranslatedQuery) map[string]string {
 	params := map[string]string{}
 	for _, param := range translated.Params {

@@ -144,6 +144,31 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 		translated.Applied = append(translated.Applied, "open_access")
 		translated.Notes = append(translated.Notes, "all bioRxiv preprints are open access, so an open-access request needs no filter parameter")
 	}
+	// Types: every bioRxiv record is a preprint, so only an
+	// exactly-{preprint} request is trivially true; any other requested
+	// set cannot be expressed and needs no parameter either way.
+	if types := normalizedTypes(query.Types); len(types) == 1 && types[0] == "preprint" {
+		translated.Applied = append(translated.Applied, "types")
+		translated.Notes = append(translated.Notes, "every bioRxiv record is a preprint, so the requested types=[preprint] is trivially true and needs no filter parameter")
+	} else if len(types) > 0 {
+		translated.Unapplied = append(translated.Unapplied, "types")
+		translated.Notes = append(translated.Notes, "bioRxiv records are all preprints; the requested types ("+strings.Join(types, ", ")+") cannot be expressed exactly, so no type filter was applied")
+	}
+	// Sort: the details API scans a date window by cursor and has no sort
+	// parameter, so newest and most_cited are unapplied. Relevance sends
+	// nothing and is deliberately reported in neither Applied nor
+	// Unapplied, matching the other adapters' relevance rule.
+	switch strings.ToLower(strings.TrimSpace(query.Sort)) {
+	case "":
+	case "relevance":
+		translated.Notes = append(translated.Notes, "bioRxiv has no sort parameter, so a relevance sort is not reported as applied and the date-window scan order is used")
+	case "newest", "most_cited":
+		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Notes = append(translated.Notes, "bioRxiv's details API has no sort parameter (it scans a date window by cursor), so the requested "+strings.ToLower(strings.TrimSpace(query.Sort))+" sort was not applied")
+	default:
+		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Notes = append(translated.Notes, "the requested sort preset ("+strings.TrimSpace(query.Sort)+") is not expressible by bioRxiv, so no sort was applied")
+	}
 	for _, concept := range concepts {
 		translated.Params = append(translated.Params, discovery.Param{
 			Name: paramConcept, Value: concept.operator + ":" + strings.Join(concept.terms, "|"),
@@ -157,6 +182,23 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 		discovery.Param{Name: paramToDate, Value: to},
 	)
 	return translated, nil
+}
+
+// normalizedTypes lowercases and deduplicates the requested type tokens
+// without reordering them, so an exactly-{preprint} request is recognised
+// even if the caller repeated the token.
+func normalizedTypes(values []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, value := range values {
+		token := strings.ToLower(strings.TrimSpace(value))
+		if token == "" || seen[token] {
+			continue
+		}
+		seen[token] = true
+		out = append(out, token)
+	}
+	return out
 }
 
 func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQuery, cursor discovery.Cursor, pageSize int) (discovery.Batch, error) {

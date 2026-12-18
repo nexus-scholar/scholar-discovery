@@ -38,7 +38,23 @@ const (
 	maxRecords = 10_000
 )
 
-const paramTerm = "term"
+const (
+	paramTerm = "term"
+	paramSort = "sort"
+)
+
+// pubmedPublicationTypes maps closed-vocabulary type tokens to the exact
+// PubMed publication-type names listed in the PubMed User Guide's
+// Publication Types list, which are searched with the [pt] field tag.
+// Tokens absent here (book, dissertation, and any unknown token) have no
+// exact [pt] mapping: one unmappable token makes the whole types
+// dimension unapplied rather than a partial filter.
+var pubmedPublicationTypes = map[string]string{
+	"article":  "Journal Article",
+	"dataset":  "Dataset",
+	"preprint": "Preprint",
+	"review":   "Review",
+}
 
 // Config holds PubMed adapter settings. APIKey takes a lookup rather than
 // a value so a key saved in installation settings applies without
@@ -147,10 +163,75 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 		translated.Unapplied = append(translated.Unapplied, "open_access")
 		translated.Notes = append(translated.Notes, "PubMed search has no open-access filter; no access claim is made for its records")
 	}
+	// Types: every requested token must have an exact [pt] mapping or the
+	// whole dimension is unapplied; a partial publication-type filter is
+	// never sent. An applied multi-token request ORs the [pt] clauses.
+	if types := normalizedTypes(query.Types); len(types) > 0 {
+		clauses := make([]string, 0, len(types))
+		mappings := make([]string, 0, len(types))
+		mappable := true
+		for _, token := range types {
+			publicationType, ok := pubmedPublicationTypes[token]
+			if !ok {
+				mappable = false
+				break
+			}
+			clauses = append(clauses, `"`+publicationType+`"[pt]`)
+			mappings = append(mappings, token+`="`+publicationType+`"[pt]`)
+		}
+		if mappable {
+			clause := strings.Join(clauses, " OR ")
+			if len(clauses) > 1 {
+				clause = "(" + clause + ")"
+			}
+			text = "(" + text + ") AND " + clause
+			translated.Applied = append(translated.Applied, "types")
+			translated.Notes = append(translated.Notes, "the requested types are sent as PubMed publication types: "+strings.Join(mappings, ", ")+"; PubMed publication types automatically include narrower publication types in a search")
+		} else {
+			translated.Unapplied = append(translated.Unapplied, "types")
+			translated.Notes = append(translated.Notes, "at least one requested type ("+strings.Join(types, ", ")+") has no exact PubMed publication-type [pt] mapping, so no partial publication-type filter was applied")
+		}
+	}
+	// Sort: newest is ESearch's documented pub_date order (publication
+	// date descending); most_cited has no ESearch equivalent. Relevance
+	// sends no sort parameter (the provider default) and is deliberately
+	// reported in neither Applied nor Unapplied.
+	params := []discovery.Param{{Name: paramTerm, Value: text}}
+	switch strings.ToLower(strings.TrimSpace(query.Sort)) {
+	case "":
+	case "relevance":
+		translated.Notes = append(translated.Notes, "a relevance sort sends no ESearch sort parameter and uses PubMed's default ordering; sort is not reported as applied")
+	case "newest":
+		params = append(params, discovery.Param{Name: paramSort, Value: "pub_date"})
+		translated.Applied = append(translated.Applied, "sort")
+		translated.Notes = append(translated.Notes, "results are sorted newest first by publication date (ESearch sort=pub_date is a descending publication-date sort)")
+	case "most_cited":
+		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Notes = append(translated.Notes, "ESearch has no citation-count sort, so the requested most_cited sort was not applied")
+	default:
+		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Notes = append(translated.Notes, "the requested sort preset ("+strings.TrimSpace(query.Sort)+") is not expressible by PubMed ESearch, so no sort was applied")
+	}
 	translated.Notes = append(translated.Notes, "PubMed pages with retstart offsets, so results can repeat or shift when the index changes between pages")
 	translated.Query = text
-	translated.Params = []discovery.Param{{Name: paramTerm, Value: text}}
+	translated.Params = params
 	return translated, nil
+}
+
+// normalizedTypes lowercases and deduplicates the requested type tokens
+// without reordering them.
+func normalizedTypes(values []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, value := range values {
+		token := strings.ToLower(strings.TrimSpace(value))
+		if token == "" || seen[token] {
+			continue
+		}
+		seen[token] = true
+		out = append(out, token)
+	}
+	return out
 }
 
 func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQuery, cursor discovery.Cursor, pageSize int) (discovery.Batch, error) {
@@ -158,10 +239,13 @@ func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQue
 		pageSize = discovery.DefaultPageSize
 	}
 	pageSize = min(pageSize, maxPageSize)
-	term := ""
+	term, sortOrder := "", ""
 	for _, param := range translated.Params {
-		if param.Name == paramTerm {
+		switch param.Name {
+		case paramTerm:
 			term = param.Value
+		case paramSort:
+			sortOrder = param.Value
 		}
 	}
 	if strings.TrimSpace(term) == "" {
@@ -178,7 +262,7 @@ func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQue
 			Warnings: []string{"PubMed ESearch serves at most 10000 results per query; paging stopped at the provider cap"},
 		}, nil
 	}
-	ids, total, warnings, err := p.search(ctx, term, start, min(pageSize, maxRecords-start))
+	ids, total, warnings, err := p.search(ctx, term, sortOrder, start, min(pageSize, maxRecords-start))
 	if err != nil {
 		return discovery.Batch{}, err
 	}
@@ -205,7 +289,7 @@ func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQue
 // straight through EFetch.
 func (p *Provider) Resolve(ctx context.Context, id discovery.Identifier) (discovery.Record, error) {
 	if doi := discovery.NormalizeDOI(id.DOI); doi != "" {
-		ids, _, _, err := p.search(ctx, doiTerm(doi), 0, 5)
+		ids, _, _, err := p.search(ctx, doiTerm(doi), "", 0, 5)
 		if err != nil {
 			return discovery.Record{}, err
 		}
@@ -234,10 +318,13 @@ func (p *Provider) detail(ctx context.Context, pmid string) (discovery.Record, e
 	return records[0], nil
 }
 
-func (p *Provider) search(ctx context.Context, term string, start, size int) ([]string, int, []string, error) {
+func (p *Provider) search(ctx context.Context, term, sortOrder string, start, size int) ([]string, int, []string, error) {
 	values := p.common()
 	values.Set("db", "pubmed")
 	values.Set("term", term)
+	if sortOrder != "" {
+		values.Set(paramSort, sortOrder)
+	}
 	values.Set("retstart", strconv.Itoa(start))
 	values.Set("retmax", strconv.Itoa(size))
 	values.Set("retmode", "json")

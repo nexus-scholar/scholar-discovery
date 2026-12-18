@@ -40,6 +40,8 @@ const (
 	paramStart       = "start"
 	paramMaxResults  = "max_results"
 	paramIDList      = "id_list"
+	paramSortBy      = "sortBy"
+	paramSortOrder   = "sortOrder"
 	// Local params travel with the stored plan so a replay applies exactly the
 	// same post-retrieval filters, but they are never sent to arXiv.
 	paramFromYear = "local_from_year"
@@ -130,8 +132,56 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 		translated.Applied = append(translated.Applied, "open_access")
 		translated.Notes = append(translated.Notes, "all arXiv records are open access, so an open-access request needs no filter parameter")
 	}
+	// Types: every arXiv record is a preprint, so only an exactly-{preprint}
+	// request is trivially true; any other requested set cannot be expressed.
+	if types := normalizedTypes(query.Types); len(types) == 1 && types[0] == "preprint" {
+		translated.Applied = append(translated.Applied, "types")
+		translated.Notes = append(translated.Notes, "every arXiv record is a preprint, so the requested types=[preprint] is trivially true and needs no filter parameter")
+	} else if len(types) > 0 {
+		translated.Unapplied = append(translated.Unapplied, "types")
+		translated.Notes = append(translated.Notes, "arXiv records are all preprints; the requested types ("+strings.Join(types, ", ")+") cannot be expressed exactly, so no type filter was applied")
+	}
+	// Sort: newest is submission-date descending via the documented
+	// sortBy/sortOrder parameters; most_cited has no arXiv equivalent.
+	// Relevance sends no sort parameter (the provider default) and is
+	// deliberately reported in neither Applied nor Unapplied.
+	switch strings.ToLower(strings.TrimSpace(query.Sort)) {
+	case "":
+	case "relevance":
+		translated.Notes = append(translated.Notes, "a relevance sort sends no sortBy/sortOrder parameters and uses arXiv's default relevance ordering; sort is not reported as applied")
+	case "newest":
+		params = append(params,
+			discovery.Param{Name: paramSortBy, Value: "submittedDate"},
+			discovery.Param{Name: paramSortOrder, Value: "descending"},
+		)
+		translated.Applied = append(translated.Applied, "sort")
+		translated.Notes = append(translated.Notes, "results are sorted newest first by submission date (sortBy=submittedDate&sortOrder=descending)")
+	case "most_cited":
+		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Notes = append(translated.Notes, "arXiv has no citation-count sort, so the requested most_cited sort was not applied")
+	default:
+		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Notes = append(translated.Notes, "the requested sort preset ("+strings.TrimSpace(query.Sort)+") is not expressible by arXiv, so no sort was applied")
+	}
 	translated.Params = params
 	return translated, nil
+}
+
+// normalizedTypes lowercases and deduplicates the requested type tokens
+// without reordering them, so an exactly-{preprint} request is recognised
+// even if the caller repeated the token.
+func normalizedTypes(values []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, value := range values {
+		token := strings.ToLower(strings.TrimSpace(value))
+		if token == "" || seen[token] {
+			continue
+		}
+		seen[token] = true
+		out = append(out, token)
+	}
+	return out
 }
 
 func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQuery, cursor discovery.Cursor, pageSize int) (discovery.Batch, error) {

@@ -461,6 +461,156 @@ func TestDescriptorDeclaresHonestCapabilities(t *testing.T) {
 	}
 }
 
+func TestTranslateTypesPreprintTriviallyTrue(t *testing.T) {
+	provider := New(Config{Enabled: true})
+	translated, err := provider.Translate(discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+		Types:    []string{"preprint"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(translated.Applied, "types") || contains(translated.Unapplied, "types") {
+		t.Fatalf("types=[preprint] not reported applied: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+	}
+	if !hasNote(translated.Notes, "trivially true") || !hasNote(translated.Notes, "preprint") {
+		t.Fatalf("trivially-true disclosure missing: %+v", translated.Notes)
+	}
+	if _, sent := paramsOf(translated)["types"]; sent {
+		t.Fatalf("a trivially-true types request sent a filter parameter: %+v", translated.Params)
+	}
+}
+
+func TestTranslateTypesOtherTokensUnapplied(t *testing.T) {
+	provider := New(Config{Enabled: true})
+	for _, types := range [][]string{{"article"}, {"book"}, {"preprint", "review"}, {"article", "preprint"}} {
+		translated, err := provider.Translate(discovery.Query{
+			Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+			Types:    types,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if contains(translated.Applied, "types") || !contains(translated.Unapplied, "types") {
+			t.Fatalf("types=%v not reported unapplied: applied=%v unapplied=%v", types, translated.Applied, translated.Unapplied)
+		}
+		if !hasNote(translated.Notes, "all preprints") {
+			t.Fatalf("types=%v lacked the all-preprints note: %+v", types, translated.Notes)
+		}
+	}
+	// An absent types request is reported in neither list.
+	translated, err := provider.Translate(discovery.Query{Concepts: []discovery.Concept{{Terms: []string{"weed"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(translated.Applied, "types") || contains(translated.Unapplied, "types") {
+		t.Fatalf("absent types was reported: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+	}
+}
+
+func TestTranslateSortNewestUsesSubmittedDateDescending(t *testing.T) {
+	provider := New(Config{Enabled: true})
+	translated, err := provider.Translate(discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+		Sort:     "newest",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(translated.Applied, "sort") || contains(translated.Unapplied, "sort") {
+		t.Fatalf("newest sort not reported applied: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+	}
+	params := paramsOf(translated)
+	if params["sortBy"] != "submittedDate" || params["sortOrder"] != "descending" {
+		t.Fatalf("newest sort params = %+v", params)
+	}
+	if !hasNote(translated.Notes, "submittedDate") || !hasNote(translated.Notes, "descending") {
+		t.Fatalf("newest sort note missing: %+v", translated.Notes)
+	}
+}
+
+func TestTranslateSortMostCitedUnappliedAndRelevanceUnclaimed(t *testing.T) {
+	provider := New(Config{Enabled: true})
+	translated, err := provider.Translate(discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+		Sort:     "most_cited",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(translated.Applied, "sort") || !contains(translated.Unapplied, "sort") {
+		t.Fatalf("most_cited not reported unapplied: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+	}
+	if !hasNote(translated.Notes, "citation") {
+		t.Fatalf("most_cited note missing: %+v", translated.Notes)
+	}
+	params := paramsOf(translated)
+	if _, sent := params["sortBy"]; sent {
+		t.Fatalf("most_cited sent a sortBy parameter: %+v", params)
+	}
+
+	// Relevance sends no sort parameter and is claimed in neither list.
+	translated, err = provider.Translate(discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+		Sort:     "relevance",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(translated.Applied, "sort") || contains(translated.Unapplied, "sort") {
+		t.Fatalf("relevance was claimed: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+	}
+	params = paramsOf(translated)
+	if _, sent := params["sortBy"]; sent {
+		t.Fatalf("relevance sent a sortBy parameter: %+v", params)
+	}
+	if _, sent := params["sortOrder"]; sent {
+		t.Fatalf("relevance sent a sortOrder parameter: %+v", params)
+	}
+	if !hasNote(translated.Notes, "relevance") {
+		t.Fatalf("relevance note missing: %+v", translated.Notes)
+	}
+
+	// An absent sort is also reported in neither list and sends nothing.
+	translated, err = provider.Translate(discovery.Query{Concepts: []discovery.Concept{{Terms: []string{"weed"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(translated.Applied, "sort") || contains(translated.Unapplied, "sort") {
+		t.Fatalf("absent sort was reported: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+	}
+}
+
+func TestFetchSendsSortParamsAndWithholdsLocalParams(t *testing.T) {
+	var seen url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.URL.Query()
+		_, _ = w.Write([]byte(feedFixture(0)))
+	}))
+	defer server.Close()
+	provider := New(Config{Enabled: true, BaseURL: server.URL})
+	from, to := 2018, 2024
+	translated, err := provider.Translate(discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+		FromYear: &from, ToYear: &to, Types: []string{"preprint"}, Sort: "newest",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.Fetch(context.Background(), translated, discovery.Cursor{}, 10); err != nil {
+		t.Fatal(err)
+	}
+	if seen.Get("sortBy") != "submittedDate" || seen.Get("sortOrder") != "descending" {
+		t.Fatalf("upstream sort params = %v", seen)
+	}
+	if seen.Has("local_from_year") || seen.Has("local_to_year") {
+		t.Fatalf("local year params leaked upstream: %v", seen)
+	}
+	if seen.Get("search_query") == "" {
+		t.Fatalf("search_query missing upstream: %v", seen)
+	}
+}
+
 func paramsOf(translated discovery.TranslatedQuery) map[string]string {
 	params := map[string]string{}
 	for _, param := range translated.Params {
