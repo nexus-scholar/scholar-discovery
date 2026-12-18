@@ -19,8 +19,8 @@
 // Credentials are read through the existing func() string lookups, never
 // logged: OPENALEX_API_KEY, SEMANTIC_SCHOLAR_API_KEY and PUBMED_API_KEY are
 // optional (all providers are exercised keyless where their adapter allows
-// it), and SCHOLAR_CONTACT_EMAIL is used for Crossref mailto / PubMed
-// contact parameters when set. Default per-provider pacing intervals from
+// it), and SCHOLAR_CONTACT_EMAIL (or SCHOLAR_EMAIL, as in the guide) is
+// used for Crossref mailto / PubMed contact parameters when set. Default per-provider pacing intervals from
 // New apply; every network subtest has a 60s context timeout.
 //
 // Budget is deliberately small: per provider one search capped at 3 records,
@@ -264,10 +264,14 @@ func liveEnvLookup(name string) func() string {
 }
 
 func liveContactEmail() func() string {
-	if strings.TrimSpace(os.Getenv("SCHOLAR_CONTACT_EMAIL")) == "" {
-		return nil
+	// SCHOLAR_CONTACT_EMAIL is preferred; SCHOLAR_EMAIL is accepted too so
+	// the name documented in guide/configuration.md works here as well.
+	for _, name := range []string{"SCHOLAR_CONTACT_EMAIL", "SCHOLAR_EMAIL"} {
+		if strings.TrimSpace(os.Getenv(name)) != "" {
+			return liveEnvLookup(name)
+		}
 	}
-	return liveEnvLookup("SCHOLAR_CONTACT_EMAIL")
+	return nil
 }
 
 func liveContext(t *testing.T) context.Context {
