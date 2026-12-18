@@ -59,7 +59,11 @@ Run `engine.Plan(req)`. Stop on errors, skipped required sources, missing concep
 
 ### 3. Reconcile retrieval
 
-Save the original request, approved plan, source versions from `engine.Providers()`, run times and final result. Review every [leg status](results.md). If a publication-year search reached a record ceiling, try smaller nonoverlapping windows and save each plan. If one year still exceeds the ceiling, document the gap. Check for undated records and date differences across sources.
+Save the original request, approved plan, source versions from `engine.Providers()`, run times and final result. Review every [leg status](results.md). Check **why** a search stopped before changing its limits:
+
+- **Record ceiling:** Try smaller nonoverlapping publication-year windows and save each plan. Check for undated records and date differences across sources. Document any year that still exceeds the ceiling.
+- **Engine runtime:** Review pacing and [deadline settings](configuration.md#timeouts-and-retries). A larger record allowance alone will not extend the search.
+- **Repeated pages or no accepted records:** Check source notes and verify the search against known papers. Save the gap in your log even if other sources finished.
 
 ### 4. Hand off to screening
 

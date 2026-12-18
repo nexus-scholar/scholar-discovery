@@ -26,7 +26,7 @@ fmt.Println(paper.Title, paper.DOI, paper.URL)
 | PubMed | Yes | Numeric PMID |
 | bioRxiv | Yes | DOI or content URL; lookup returns the latest posted version |
 
-Compare the returned title, authors and year with your reference. `bad_request` can mean the source cannot use that kind of identifier. `not_found` means the lookup found no record there.
+Compare the returned title, authors and year with your reference. `Resolve` applies [record size limits](results.md#record-size-limits) silently because a lookup has no search leg to carry notes. `bad_request` can mean the source cannot use that kind of identifier. `not_found` means the lookup found no record there.
 
 ## Follow a citation trail
 
@@ -83,7 +83,7 @@ func trace(ctx context.Context, engine *discovery.Engine, doi string) error {
 }
 ```
 
-`PlanCitations` checks capabilities offline. Each `CitationPage` reads one page and may make several HTTP calls. Set separate limits for seeds, pages, depth and elapsed time. Search `TotalLimit` and search retries do not govern these calls.
+`PlanCitations` checks capabilities offline. Each `CitationPage` reads one page and may make several HTTP calls. Set separate limits for seeds, pages, depth and elapsed time. Search `TotalLimit`, `WithMaxRuntime` and search retries do not govern these calls. Built-in citation reads bound metadata; check all other fields before storing or displaying them.
 
 ## Interpret the trail
 
