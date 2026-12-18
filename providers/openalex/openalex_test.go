@@ -423,6 +423,24 @@ func TestRebuildAbstractSpanRelativeToEntryCount(t *testing.T) {
 	}
 }
 
+func TestRebuildAbstractJoinAmplificationDropped(t *testing.T) {
+	// One 20,000-byte word at 2,000 positions would join to ~40 MB from a
+	// ~29 KB payload (span passes: highest 1999 <= 4*2000). The byte budget
+	// must drop it before allocating. A modest repeat stays intact.
+	longWord := strings.Repeat("x", 20_000)
+	positions := make([]int, 2000)
+	for i := range positions {
+		positions[i] = i
+	}
+	if got := rebuildAbstract(map[string][]int{longWord: positions}); got != "" {
+		t.Fatalf("amplified rebuild = %d bytes, want dropped abstract", len(got))
+	}
+	small := rebuildAbstract(map[string][]int{longWord: positions[:40]})
+	if len(small) != 40*len(longWord)+39 {
+		t.Fatalf("modest repeat = %d bytes, want %d", len(small), 40*len(longWord)+39)
+	}
+}
+
 func TestFetchDropsAbstractWithPathologicalPosition(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
