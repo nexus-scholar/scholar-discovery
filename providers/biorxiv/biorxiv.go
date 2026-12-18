@@ -372,6 +372,11 @@ type detailsEntry struct {
 	Version  string `json:"version"`
 	Category string `json:"category"`
 	Abstract string `json:"abstract"`
+	// Published is the DOI of the published version, or "NA" when the
+	// preprint has not been published; License is the upstream licence
+	// string. Both are carried only as record metadata (see record).
+	Published string `json:"published"`
+	License   string `json:"license"`
 }
 
 func (e detailsEntry) record() discovery.Record {
@@ -404,6 +409,23 @@ func (e detailsEntry) record() discovery.Record {
 	}
 	if record.ProviderID == "" && discovery.TitleKey(record.Title) != "" {
 		record.ProviderID = "biorxiv-" + discovery.TitleKey(record.Title)
+	}
+	// "NA" is upstream's not-published sentinel (as for Version above), so
+	// it is treated as absent rather than normalized into a DOI.
+	if published := discovery.NormalizeDOI(e.Published); published != "" && !strings.EqualFold(published, "NA") {
+		if record.Metadata == nil {
+			record.Metadata = map[string]map[string]string{}
+		}
+		record.Metadata[Key] = map[string]string{"published_doi": published}
+	}
+	if license := collapse(e.License); license != "" && !strings.EqualFold(license, "NA") {
+		if record.Metadata == nil {
+			record.Metadata = map[string]map[string]string{}
+		}
+		if record.Metadata[Key] == nil {
+			record.Metadata[Key] = map[string]string{}
+		}
+		record.Metadata[Key]["license"] = license
 	}
 	return record
 }

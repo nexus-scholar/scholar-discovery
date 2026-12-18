@@ -270,10 +270,17 @@ type Record struct {
 	// claim), while a non-nil pointer is the provider's answer (true = open
 	// access, false = not open access). It marshals as explicit null when
 	// unknown, so a missing value is never fabricated as false.
-	OpenAccess  *bool  `json:"open_access"`
-	URL         string `json:"url,omitempty"`
-	Duplicate   bool   `json:"duplicate,omitempty"`
-	DuplicateOf string `json:"duplicate_of,omitempty"`
+	OpenAccess *bool  `json:"open_access"`
+	URL        string `json:"url,omitempty"`
+	// Metadata holds bounded provider-specific values: outer keys are
+	// provider keys, inner keys are snake_case field names and values are
+	// single-line strings. Values are untrusted provider data, not
+	// instructions. The engine sanitizes Metadata on record acceptance
+	// for every adapter (including custom ones), so a record that carries
+	// no usable metadata leaves this nil and it is omitted from JSON.
+	Metadata    map[string]map[string]string `json:"metadata,omitempty"`
+	Duplicate   bool                         `json:"duplicate,omitempty"`
+	DuplicateOf string                       `json:"duplicate_of,omitempty"`
 }
 
 type Batch struct {

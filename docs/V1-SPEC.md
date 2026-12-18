@@ -43,7 +43,7 @@ A Go developer can integrate scholarly discovery into an application, understand
 - Offer a documented normalized scholarly record with stable source/provider identity, identifiers, title, authors, publication information, links, and other fields supported consistently enough to be useful.
 - Represent unknown values distinctly from negative values, especially open-access status. Never fabricate missing metadata.
 - Preserve at least record-level provider provenance and retrieval context. Clearly distinguish this from field-level provenance, which is deferred.
-- Provide a bounded, opt-in path for provider-specific metadata if it can be done safely and consistently; otherwise defer it explicitly rather than claiming it exists.
+- Provide a bounded path for provider-specific metadata through `Record.Metadata` (outer key: provider key; inner keys: snake_case field names; values: single-line strings, `json:"metadata,omitempty"`). The engine sanitizes metadata on record acceptance for every adapter, including custom ones: keys are trimmed and empties dropped, value whitespace is collapsed, and counts/lengths are capped (4 providers, 8 fields per provider, 200 runes per value; excess dropped deterministically, never failing a leg). bioRxiv populates `published_doi` and `license` when present upstream. This record-level path does not replace the deferred field-level provenance above.
 
 ### 5. Configuration and transport
 

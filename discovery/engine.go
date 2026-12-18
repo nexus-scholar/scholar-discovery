@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type Request struct {
@@ -421,6 +423,7 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 				continue
 			}
 			seenIDs[identity] = true
+			record.Metadata = sanitizeMetadata(record.Metadata)
 			result.records = append(result.records, record)
 			fetched++
 		}
@@ -618,6 +621,90 @@ func contains(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// Bounds for Record.Metadata enforced by sanitizeMetadata on acceptance.
+// A record normally carries metadata from its own provider only, so four
+// providers already allows corroborating sources without letting one
+// record bloat a whole run; eight fields per provider is generous for
+// auxiliary values (bioRxiv uses two); and 200 runes per value comfortably
+// covers DOIs and licence names while keeping metadata from becoming a
+// second, unbounded abstract channel. Excess is dropped deterministically
+// (sorted keys) rather than failing the leg.
+const (
+	maxMetadataProviders       = 4
+	maxMetadataKeysPerProvider = 8
+	maxMetadataValueRunes      = 200
+)
+
+type trimmedKey struct{ key, raw string }
+
+// metadataKeys returns the map keys trimmed, empties dropped, sorted by
+// trimmed key (raw key breaks ties between keys that trim to the same
+// string) so excess dropping in sanitizeMetadata is deterministic.
+func metadataKeys[V any](values map[string]V) []trimmedKey {
+	keys := make([]trimmedKey, 0, len(values))
+	for raw := range values {
+		if key := strings.TrimSpace(raw); key != "" {
+			keys = append(keys, trimmedKey{key: key, raw: raw})
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].key != keys[j].key {
+			return keys[i].key < keys[j].key
+		}
+		return keys[i].raw < keys[j].raw
+	})
+	return keys
+}
+
+// sanitizeMetadata builds a NEW bounded copy of adapter-supplied metadata:
+// keys are trimmed (empties dropped, duplicates after trimming resolved
+// deterministically), values have whitespace collapsed to single spaces
+// (empties dropped) and are truncated to maxMetadataValueRunes. Providers
+// or fields that contribute nothing do not consume the bounds, and no leg
+// note is added: sanitizing never fails. An empty result is nil so the
+// omitempty JSON field disappears.
+func sanitizeMetadata(metadata map[string]map[string]string) map[string]map[string]string {
+	if len(metadata) == 0 {
+		return nil
+	}
+	cleaned := make(map[string]map[string]string, min(len(metadata), maxMetadataProviders))
+	for _, provider := range metadataKeys(metadata) {
+		if len(cleaned) >= maxMetadataProviders {
+			break
+		}
+		if _, seen := cleaned[provider.key]; seen {
+			continue
+		}
+		inner := make(map[string]string, min(len(metadata[provider.raw]), maxMetadataKeysPerProvider))
+		for _, field := range metadataKeys(metadata[provider.raw]) {
+			if len(inner) >= maxMetadataKeysPerProvider {
+				break
+			}
+			if _, seen := inner[field.key]; seen {
+				continue
+			}
+			value := strings.Join(strings.Fields(metadata[provider.raw][field.raw]), " ")
+			if value == "" {
+				continue
+			}
+			if utf8.RuneCountInString(value) > maxMetadataValueRunes {
+				value = strings.TrimSpace(string([]rune(value)[:maxMetadataValueRunes]))
+				if value == "" {
+					continue
+				}
+			}
+			inner[field.key] = value
+		}
+		if len(inner) > 0 {
+			cleaned[provider.key] = inner
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	return cleaned
 }
 
 func timestamp() string {
