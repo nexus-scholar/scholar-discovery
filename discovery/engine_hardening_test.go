@@ -149,7 +149,7 @@ func TestRunHardeningPanicReleasesBudgetReservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	budget := &runBudget{remaining: 5}
+	budget := newRunBudget(5)
 	result := engine.runLeg(context.Background(), panicking, plan.Legs[0], func(Progress) {}, budget)
 	if result.Status != LegFailed {
 		t.Fatalf("runLeg panic status = %q, want failed: %+v", result.Status, result)

@@ -3,6 +3,7 @@ package discovery
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -71,9 +72,13 @@ type Result struct {
 	Legs           []LegResult `json:"legs"`
 	Records        []Record    `json:"records"`
 	DuplicateCount int         `json:"duplicate_count"`
-	// BudgetExhausted is true when the per-run record cap (Plan.TotalLimit)
-	// stopped at least one leg. It is false when a leg merely hit its own
-	// per-leg cap, and false when no run cap was set.
+	// BudgetExhausted is true only when the run actually consumed the whole
+	// per-run record cap (Plan.TotalLimit > 0 and the committed accepted
+	// count reached TotalLimit at run end) AND at least one leg stopped
+	// because it still wanted more records than the spent budget allowed.
+	// It is false when no run cap was set, when a leg merely hit its own
+	// per-leg cap, and when the records happened to end exactly at the cap
+	// with every leg completing naturally (no leg wanted another page).
 	BudgetExhausted bool   `json:"budget_exhausted,omitempty"`
 	Error           string `json:"error,omitempty"`
 	StartedAt       string `json:"started_at"`
@@ -101,6 +106,70 @@ type Engine struct {
 	Attempts      int
 	RetryDelay    func(attempt int) time.Duration
 	Concurrency   int
+	// MaxRuntime bounds the elapsed wall-clock time of one Run. A positive
+	// value is the engine bound (a sooner caller deadline still wins by
+	// context propagation). Zero or negative means DefaultMaxRuntime, but
+	// that default is applied only when the caller's context carries no
+	// deadline, so a caller-supplied deadline is never silently tightened.
+	// The bound is run-level: per-request HTTP client timeouts inside a
+	// provider still apply to each request and neither replaces the other.
+	// Expiry by this bound ends legs LegCapped with note
+	// "engine runtime bound exceeded; leg stopped" (see runtimeContext);
+	// caller cancellation/deadlines keep the LegCancelled semantics.
+	MaxRuntime time.Duration
+}
+
+// DefaultMaxRuntime is the run bound applied when Engine.MaxRuntime is not
+// positive and the caller's context has no deadline. Ten minutes is far
+// beyond a well-behaved run (bounded legs, pages and retries) while still
+// guaranteeing a deadline-less caller cannot hang forever on slow-trickle
+// providers.
+const DefaultMaxRuntime = 10 * time.Minute
+
+// errEngineRuntimeBound is the cancellation cause for engine-bound expiry,
+// distinguishing it from caller cancellation and caller deadlines.
+var errEngineRuntimeBound = errors.New("engine runtime bound exceeded")
+
+const engineRuntimeBoundNote = "engine runtime bound exceeded; leg stopped"
+
+// runtimeBound resolves the engine timer for one run: a positive
+// MaxRuntime always arms it (a sooner caller deadline still wins by
+// propagation); otherwise the default arms only when the caller set no
+// deadline, and zero means "no engine timer, the caller's deadline rules".
+func (e *Engine) runtimeBound(ctx context.Context) time.Duration {
+	bound := time.Duration(0)
+	if e != nil {
+		bound = e.MaxRuntime
+	}
+	if bound > 0 {
+		return bound
+	}
+	if _, callerHasDeadline := ctx.Deadline(); callerHasDeadline {
+		return 0
+	}
+	return DefaultMaxRuntime
+}
+
+// runtimeContext derives the per-run context for RunWithProgress. It uses
+// context.WithCancelCause so an expiry of the engine's own bound (explicit
+// MaxRuntime, or DefaultMaxRuntime when the caller set no deadline) is
+// distinguishable via context.Cause from caller cancellation/deadlines,
+// which propagate as their own cause.
+func (e *Engine) runtimeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	derived, cancel := context.WithCancelCause(ctx)
+	bound := e.runtimeBound(ctx)
+	if bound <= 0 {
+		return derived, func() { cancel(context.Canceled) }
+	}
+	timer := time.AfterFunc(bound, func() { cancel(errEngineRuntimeBound) })
+	return derived, func() {
+		timer.Stop()
+		cancel(context.Canceled)
+	}
+}
+
+func engineBoundExceeded(ctx context.Context) bool {
+	return errors.Is(context.Cause(ctx), errEngineRuntimeBound)
 }
 
 // Option configures an Engine at construction. Options are applied in
@@ -127,6 +196,12 @@ func WithGlobalCeiling(ceiling int) Option {
 // WithRetryDelay sets the backoff between fetch attempts.
 func WithRetryDelay(delay func(attempt int) time.Duration) Option {
 	return func(e *Engine) { e.RetryDelay = delay }
+}
+
+// WithMaxRuntime sets the run-level elapsed-time bound. A zero or negative
+// value selects the documented default (see Engine.MaxRuntime).
+func WithMaxRuntime(maxRuntime time.Duration) Option {
+	return func(e *Engine) { e.MaxRuntime = maxRuntime }
 }
 
 func NewEngine(registry *Registry, options ...Option) *Engine {
@@ -349,6 +424,10 @@ func (e *Engine) Resolve(ctx context.Context, providerKey string, id Identifier)
 	if record.Provider == "" {
 		record.Provider = providerKey
 	}
+	// Resolve returns a single record with no leg to note truncation on, so
+	// the retained-size caps apply silently here (see runLeg for the noted
+	// search path).
+	truncateRecordForSize(&record)
 	return record, nil
 }
 
@@ -457,6 +536,9 @@ type Progress struct {
 // stop when both would fire. A nil callback behaves exactly like Run.
 func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(Progress)) Result {
 	plan, validationPanics := e.revalidatePlanForRun(plan)
+	callerCtx := ctx
+	ctx, cancelRun := e.runtimeContext(ctx)
+	defer cancelRun()
 	result := Result{Plan: plan, Legs: make([]LegResult, len(plan.Legs)), Records: []Record{}, StartedAt: timestamp()}
 	var progressMu sync.Mutex
 	report := func(progress Progress) {
@@ -499,7 +581,7 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 	slots := make(chan struct{}, concurrency)
 	var budget *runBudget
 	if plan.TotalLimit > 0 {
-		budget = &runBudget{remaining: plan.TotalLimit}
+		budget = newRunBudget(plan.TotalLimit)
 	}
 	var group sync.WaitGroup
 	for index, leg := range plan.Legs {
@@ -546,7 +628,10 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 	if budget != nil && budget.isExhausted() {
 		result.BudgetExhausted = true
 	}
-	result.Status, result.Error = runStatus(ctx, result.Legs)
+	// Status is judged against the caller's context, not the derived one:
+	// an engine-bound expiry ends legs LegCapped, and the derived ctx being
+	// done must not relabel the capped run as cancelled.
+	result.Status, result.Error = runStatus(callerCtx, result.Legs)
 	result.FinishedAt = timestamp()
 	return result
 }
@@ -705,51 +790,90 @@ func cloneProgressRecords(records []Record) []Record {
 }
 
 // runBudget is the shared per-run record budget. remaining counts slots not
-// yet reserved or committed to an accepted record, so the sum of accepted
-// records across legs can never exceed the run cap: a leg reserves slots
-// before each acceptance serve (whether the records come from a fresh fetch
-// or from the leg's oversized-page buffer) and releases the unused part
-// after counting how many records it appended in that serve. Buffered
-// records hold no reservation while waiting, so each accepted record is
-// covered by exactly one granted reservation and TotalLimit stays exact.
+// yet reserved or committed to an accepted record, outstanding counts slots
+// reserved by in-flight serves, and committed counts slots consumed by
+// accepted records, so remaining+outstanding+committed == total always and
+// the sum of accepted records across legs can never exceed the run cap: a
+// leg reserves slots before each acceptance serve (whether the records come
+// from a fresh fetch or from the leg's oversized-page buffer) and settles
+// the reservation after counting how many records it appended in that
+// serve. Buffered records hold no reservation while waiting, so each
+// accepted record is covered by exactly one granted reservation and
+// TotalLimit stays exact.
 type runBudget struct {
-	mu        sync.Mutex
-	remaining int
-	exhausted bool
+	mu           sync.Mutex
+	total        int
+	remaining    int
+	outstanding  int
+	committed    int
+	stoppedByCap bool
+	// changed is closed and replaced on every settle, broadcasting a state
+	// change to legs waiting in reserve for slots to free up.
+	changed chan struct{}
 }
 
-// reserve takes up to want slots and returns how many were taken (zero when
-// the run budget is empty, which also records exhaustion for the result).
-func (b *runBudget) reserve(want int) int {
+func newRunBudget(total int) *runBudget {
+	return &runBudget{total: total, remaining: total, changed: make(chan struct{})}
+}
+
+// reserve takes up to want slots. When every slot is merely in-flight
+// (remaining == 0 but committed < total) it waits for the next settle
+// broadcast or ctx.Done and retries, instead of killing the leg on a
+// transient zero. It returns zero only when the budget is truly spent
+// (committed == total, which also records stoppedByCap for the caller that
+// still wanted records) or when ctx ends the wait.
+func (b *runBudget) reserve(ctx context.Context, want int) int {
 	if want <= 0 {
 		return 0
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.remaining <= 0 {
-		b.exhausted = true
-		return 0
+	for {
+		b.mu.Lock()
+		if b.remaining > 0 {
+			if want > b.remaining {
+				want = b.remaining
+			}
+			b.remaining -= want
+			b.outstanding += want
+			b.mu.Unlock()
+			return want
+		}
+		if b.committed >= b.total {
+			b.stoppedByCap = true
+			b.mu.Unlock()
+			return 0
+		}
+		changed := b.changed
+		b.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return 0
+		}
 	}
-	if want > b.remaining {
-		want = b.remaining
-	}
-	b.remaining -= want
-	return want
 }
 
-func (b *runBudget) release(unused int) {
-	if unused <= 0 {
-		return
-	}
+// settle closes out one reservation: reserved slots are split into the
+// accepted count (committed) and the unused remainder (back to remaining),
+// then waiting legs are woken to retry. Every serve settles exactly once,
+// including fetch-error and cancellation paths, so no slot leaks.
+func (b *runBudget) settle(reserved, accepted int) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.remaining += unused
+	b.outstanding -= reserved
+	b.committed += accepted
+	b.remaining += reserved - accepted
+	close(b.changed)
+	b.changed = make(chan struct{})
+	b.mu.Unlock()
 }
 
+// isExhausted reports the truthful end-of-run state (see
+// Result.BudgetExhausted): the cap was fully committed and at least one leg
+// stopped because it wanted more than the spent budget allowed. It is never
+// latched by a transient all-in-flight zero.
 func (b *runBudget) isExhausted() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.exhausted
+	return b.total > 0 && b.committed >= b.total && b.stoppedByCap
 }
 
 func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, report func(Progress), budget *runBudget) (result LegResult) {
@@ -800,12 +924,10 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 	serveStart := 0
 	defer func() {
 		if budget != nil && outstandingReserve > 0 {
-			// Release only the unused part of the reservation: records
-			// this serve already accepted (retained on the failed leg)
-			// stay charged against the run budget.
-			if unused := outstandingReserve - (len(result.records) - serveStart); unused > 0 {
-				budget.release(unused)
-			}
+			// Settle the outstanding reservation: records this serve
+			// already accepted (retained on the failed leg) stay charged
+			// against the run budget; the unused part returns.
+			budget.settle(outstandingReserve, len(result.records)-serveStart)
 			outstandingReserve = 0
 		}
 		if recovered := recover(); recovered != nil {
@@ -818,8 +940,13 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 	}()
 	for {
 		if ctx.Err() != nil {
-			result.Status = LegCancelled
-			result.Error = AsProviderError(leg.Provider, ctx.Err())
+			if engineBoundExceeded(ctx) {
+				result.Notes = appendNote(result.Notes, engineRuntimeBoundNote)
+				result.Status = LegCapped
+			} else {
+				result.Status = LegCancelled
+				result.Error = AsProviderError(leg.Provider, ctx.Err())
+			}
 			break
 		}
 		size := leg.PageSize
@@ -832,12 +959,22 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			if legRemaining := leg.Cap - fetched; legRemaining < want {
 				want = legRemaining
 			}
-			reserve = budget.reserve(want)
+			reserve = budget.reserve(ctx, want)
 			outstandingReserve = reserve
 			serveStart = len(result.records)
 			if reserve == 0 && want > 0 {
-				result.Notes = appendNote(result.Notes, "run record budget exhausted; leg stopped")
-				result.Status = LegCapped
+				switch {
+				case engineBoundExceeded(ctx):
+					result.Notes = appendNote(result.Notes, engineRuntimeBoundNote)
+					result.Status = LegCapped
+				case ctx.Err() != nil:
+					result.Status = LegCancelled
+					result.Error = AsProviderError(leg.Provider, ctx.Err())
+				default:
+					// Zero with a live ctx means the cap is truly spent.
+					result.Notes = appendNote(result.Notes, "run record budget exhausted; leg stopped")
+					result.Status = LegCapped
+				}
 				break
 			}
 			if reserve > 0 {
@@ -848,15 +985,19 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			fetchedBatch, err := e.fetch(ctx, provider, leg.Translated, cursor, size)
 			if err != nil {
 				if budget != nil {
-					budget.release(reserve)
+					budget.settle(reserve, 0)
 					outstandingReserve = 0
 				}
-				failure := AsProviderError(leg.Provider, err)
-				result.Error = failure
-				if ctx.Err() != nil {
-					result.Status = LegCancelled
+				if engineBoundExceeded(ctx) {
+					result.Notes = appendNote(result.Notes, engineRuntimeBoundNote)
+					result.Status = LegCapped
 				} else {
-					result.Status = LegFailed
+					result.Error = AsProviderError(leg.Provider, err)
+					if ctx.Err() != nil {
+						result.Status = LegCancelled
+					} else {
+						result.Status = LegFailed
+					}
 				}
 				break
 			}
@@ -896,12 +1037,15 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			}
 			seenIDs[identity] = true
 			record.Metadata = sanitizeMetadata(record.Metadata)
+			if truncateRecordForSize(&record) {
+				result.Notes = appendNote(result.Notes, truncatedRecordNote)
+			}
 			result.records = append(result.records, record)
 			fetched++
 		}
 		pending = pending[consumed:]
 		if budget != nil {
-			budget.release(reserve - (len(result.records) - start))
+			budget.settle(reserve, len(result.records)-start)
 			outstandingReserve = 0
 		}
 		if len(result.records) > start {
@@ -915,8 +1059,11 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 		// is cancelled with its records retained, even when this serve
 		// would otherwise have completed or capped it; the loop-top ctx
 		// check likewise precedes budget reservation, so cancellation
-		// wins over a budget-exhaustion stop when both would fire.
-		if ctx.Err() != nil {
+		// wins over a budget-exhaustion stop when both would fire. The
+		// exception is engine runtime-bound expiry: that is not a caller
+		// cancellation, so those legs fall through to the capped
+		// classifications (or the loop-top runtime-bound stop) instead.
+		if ctx.Err() != nil && !engineBoundExceeded(ctx) {
 			result.Status = LegCancelled
 			result.Error = AsProviderError(leg.Provider, ctx.Err())
 			break
@@ -1192,6 +1339,71 @@ const (
 	maxMetadataKeysPerProvider = 8
 	maxMetadataValueRunes      = 200
 )
+
+// Retained-size caps enforced by truncateRecordForSize on acceptance. The
+// run/record caps bound counts, not bytes, so one fat record per slot could
+// otherwise retain unbounded memory across a whole run. These bounds are
+// generous for legitimate records (real titles, venues, types, URLs, DOIs
+// and provider identifiers are far shorter; abstracts of 64K runes far
+// exceed ordinary papers) while keeping the worst retained record bounded.
+// Oversized values are truncated on rune boundaries, never dropped.
+const (
+	maxRecordTitleRunes      = 2000
+	maxRecordAbstractRunes   = 65536
+	maxRecordVenueRunes      = 2000
+	maxRecordTypeRunes       = 2000
+	maxRecordURLRunes        = 2000
+	maxRecordDOIRunes        = 2000
+	maxRecordProviderIDRunes = 2000
+	maxRecordAuthors         = 200
+	maxRecordAuthorNameRunes = 500
+	truncatedRecordNote      = "truncated oversized record fields to the engine size caps"
+)
+
+// truncateRunes returns the longest prefix of value with at most limit
+// runes, cutting only on rune boundaries.
+func truncateRunes(value string, limit int) string {
+	if utf8.RuneCountInString(value) <= limit {
+		return value
+	}
+	count := 0
+	for index := range value {
+		if count == limit {
+			return value[:index]
+		}
+		count++
+	}
+	return value
+}
+
+// truncateRecordForSize applies the retained-size caps above in place and
+// reports whether anything was truncated. It changes size only: content
+// cleaning (controls, URL schemes, whitespace) belongs to sanitization,
+// not here.
+func truncateRecordForSize(record *Record) bool {
+	truncated := false
+	apply := func(field *string, limit int) {
+		if cut := truncateRunes(*field, limit); cut != *field {
+			*field = cut
+			truncated = true
+		}
+	}
+	apply(&record.Title, maxRecordTitleRunes)
+	apply(&record.Abstract, maxRecordAbstractRunes)
+	apply(&record.Venue, maxRecordVenueRunes)
+	apply(&record.Type, maxRecordTypeRunes)
+	apply(&record.URL, maxRecordURLRunes)
+	apply(&record.DOI, maxRecordDOIRunes)
+	apply(&record.ProviderID, maxRecordProviderIDRunes)
+	if len(record.Authors) > maxRecordAuthors {
+		record.Authors = record.Authors[:maxRecordAuthors]
+		truncated = true
+	}
+	for index := range record.Authors {
+		apply(&record.Authors[index], maxRecordAuthorNameRunes)
+	}
+	return truncated
+}
 
 type trimmedKey struct{ key, raw string }
 

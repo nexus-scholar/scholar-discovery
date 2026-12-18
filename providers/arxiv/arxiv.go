@@ -226,18 +226,28 @@ func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQue
 			return discovery.Batch{}, err
 		}
 		total := feed.total()
-		start += len(feed.Entries)
 		if !filtering && total != nil {
 			reported := *total
 			batch.Total = &reported
 		}
-		for _, entry := range feed.Entries {
+		// Oversized-page guard: a feed must never grow the batch past the
+		// requested pageSize (the server may ignore max_results). The
+		// cursor below advances only past entries actually consumed from
+		// this feed, so any remainder of an oversized feed is re-fetched
+		// by the next Fetch instead of being skipped past the cursor.
+		consumed := len(feed.Entries)
+		for index, entry := range feed.Entries {
+			if len(batch.Records) >= pageSize {
+				consumed = index
+				break
+			}
 			record := entry.record()
 			if filtering && !withinYears(record.Year, fromYear, toYear) {
 				continue
 			}
 			batch.Records = append(batch.Records, record)
 		}
+		start += consumed
 		more := len(feed.Entries) > 0
 		switch {
 		case !more:

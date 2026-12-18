@@ -636,3 +636,38 @@ func hasNote(notes []string, fragment string) bool {
 	}
 	return false
 }
+
+// An oversized feed (the server ignores max_results and returns more
+// entries than requested) must not grow the batch past pageSize, and the
+// cursor must advance only past the consumed entries so the remainder is
+// re-fetched next time instead of skipped.
+func TestFetchGuardsOversizedPage(t *testing.T) {
+	entries := []string{
+		entryFixture("2401.00001v1", "2024-01-01T00:00:00Z", "One"),
+		entryFixture("2401.00002v1", "2024-01-01T00:00:00Z", "Two"),
+		entryFixture("2401.00003v1", "2024-01-01T00:00:00Z", "Three"),
+		entryFixture("2401.00004v1", "2024-01-01T00:00:00Z", "Four"),
+		entryFixture("2401.00005v1", "2024-01-01T00:00:00Z", "Five"),
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(feedFixture(5, entries...)))
+	}))
+	defer server.Close()
+	provider := New(Config{Enabled: true, BaseURL: server.URL})
+	batch, err := provider.Fetch(context.Background(), discovery.TranslatedQuery{Provider: Key}, discovery.Cursor{}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Records) != 2 {
+		t.Fatalf("records = %d, want the requested pageSize 2 despite the oversized feed: %+v", len(batch.Records), batch.Records)
+	}
+	if batch.Records[0].ProviderID != "2401.00001" || batch.Records[1].ProviderID != "2401.00002" {
+		t.Fatalf("records = %+v, want the first two entries", batch.Records)
+	}
+	if batch.Next.Offset != 2 {
+		t.Fatalf("next offset = %d, want 2 (only consumed entries advance the cursor)", batch.Next.Offset)
+	}
+	if !batch.HasMore {
+		t.Fatalf("oversized feed remainder not reported as more: %+v", batch)
+	}
+}
