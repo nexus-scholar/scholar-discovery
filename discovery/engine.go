@@ -15,9 +15,14 @@ type Request struct {
 	Purpose   string   `json:"purpose,omitempty"`
 	Providers []string `json:"providers,omitempty"`
 	Query     Query    `json:"query"`
-	Limit     int      `json:"limit,omitempty"`
-	PageSize  int      `json:"page_size,omitempty"`
-	Strict    bool     `json:"strict,omitempty"`
+	// Limit caps accepted records per provider leg (subject to provider and
+	// engine ceilings).
+	Limit int `json:"limit,omitempty"`
+	// TotalLimit caps accepted records across the whole run. Zero means no
+	// run cap; per-leg limits still apply. It must be between 0 and 1000000.
+	TotalLimit int  `json:"total_limit,omitempty"`
+	PageSize   int  `json:"page_size,omitempty"`
+	Strict     bool `json:"strict,omitempty"`
 }
 
 type PlannedLeg struct {
@@ -38,6 +43,9 @@ type Plan struct {
 	Legs      []PlannedLeg `json:"legs"`
 	Warnings  []string     `json:"warnings"`
 	Digest    string       `json:"digest"`
+	// TotalLimit is the validated per-run record cap from the request
+	// (zero means no run cap). Stored so a persisted plan carries its budget.
+	TotalLimit int `json:"total_limit"`
 }
 
 type LegResult struct {
@@ -63,9 +71,13 @@ type Result struct {
 	Legs           []LegResult `json:"legs"`
 	Records        []Record    `json:"records"`
 	DuplicateCount int         `json:"duplicate_count"`
-	Error          string      `json:"error,omitempty"`
-	StartedAt      string      `json:"started_at"`
-	FinishedAt     string      `json:"finished_at"`
+	// BudgetExhausted is true when the per-run record cap (Plan.TotalLimit)
+	// stopped at least one leg. It is false when a leg merely hit its own
+	// per-leg cap, and false when no run cap was set.
+	BudgetExhausted bool   `json:"budget_exhausted,omitempty"`
+	Error           string `json:"error,omitempty"`
+	StartedAt       string `json:"started_at"`
+	FinishedAt      string `json:"finished_at"`
 }
 
 type Engine struct {
@@ -141,6 +153,10 @@ func (e *Engine) Plan(request Request) (Plan, error) {
 	if limit < 1 || limit > 1_000_000 {
 		return plan, invalid("limit", "must be between 1 and 1000000")
 	}
+	if request.TotalLimit < 0 || request.TotalLimit > 1_000_000 {
+		return plan, invalid("total_limit", "must be between 0 and 1000000")
+	}
+	plan.TotalLimit = request.TotalLimit
 	pageSize := request.PageSize
 	if pageSize == 0 {
 		pageSize = DefaultPageSize
@@ -396,6 +412,10 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 		concurrency = 4
 	}
 	slots := make(chan struct{}, concurrency)
+	var budget *runBudget
+	if plan.TotalLimit > 0 {
+		budget = &runBudget{remaining: plan.TotalLimit}
+	}
 	var group sync.WaitGroup
 	for index, leg := range plan.Legs {
 		if leg.Skipped {
@@ -412,7 +432,7 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 			defer group.Done()
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			result.Legs[index] = e.runLeg(ctx, provider, leg, report)
+			result.Legs[index] = e.runLeg(ctx, provider, leg, report, budget)
 		}(index, leg, provider)
 	}
 	group.Wait()
@@ -420,12 +440,60 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 		result.Records = append(result.Records, leg.records...)
 	}
 	result.DuplicateCount = annotateDuplicates(result.Records)
+	if budget != nil && budget.isExhausted() {
+		result.BudgetExhausted = true
+	}
 	result.Status, result.Error = runStatus(ctx, result.Legs)
 	result.FinishedAt = timestamp()
 	return result
 }
 
-func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, report func(Progress)) LegResult {
+// runBudget is the shared per-run record budget. remaining counts slots not
+// yet reserved or committed to an accepted record, so the sum of accepted
+// records across legs can never exceed the run cap: a leg reserves slots
+// before fetching a page and releases the unused part after counting how
+// many records it appended from that page.
+type runBudget struct {
+	mu        sync.Mutex
+	remaining int
+	exhausted bool
+}
+
+// reserve takes up to want slots and returns how many were taken (zero when
+// the run budget is empty, which also records exhaustion for the result).
+func (b *runBudget) reserve(want int) int {
+	if want <= 0 {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.remaining <= 0 {
+		b.exhausted = true
+		return 0
+	}
+	if want > b.remaining {
+		want = b.remaining
+	}
+	b.remaining -= want
+	return want
+}
+
+func (b *runBudget) release(unused int) {
+	if unused <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.remaining += unused
+}
+
+func (b *runBudget) isExhausted() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.exhausted
+}
+
+func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, report func(Progress), budget *runBudget) LegResult {
 	result := LegResult{
 		Provider: leg.Provider, Cap: leg.Cap, CapSource: leg.CapSource, PageSize: leg.PageSize,
 		Translated: leg.Translated, Notes: append([]string(nil), leg.Translated.Notes...),
@@ -445,8 +513,27 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 		if remaining := leg.Cap - fetched; remaining > 0 && remaining < size {
 			size = remaining
 		}
+		reserve := 0
+		if budget != nil {
+			want := size
+			if legRemaining := leg.Cap - fetched; legRemaining < want {
+				want = legRemaining
+			}
+			reserve = budget.reserve(want)
+			if reserve == 0 && want > 0 {
+				result.Notes = appendNote(result.Notes, "run record budget exhausted; leg stopped")
+				result.Status = LegCapped
+				break
+			}
+			if reserve > 0 {
+				size = reserve
+			}
+		}
 		batch, err := e.fetch(ctx, provider, leg.Translated, cursor, size)
 		if err != nil {
+			if budget != nil {
+				budget.release(reserve)
+			}
 			failure := AsProviderError(leg.Provider, err)
 			result.Error = failure
 			if ctx.Err() != nil {
@@ -467,6 +554,9 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			if fetched >= leg.Cap {
 				break
 			}
+			if budget != nil && reserve > 0 && len(result.records)-start >= reserve {
+				break
+			}
 			if record.Provider == "" {
 				record.Provider = leg.Provider
 			}
@@ -483,6 +573,9 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			record.Metadata = sanitizeMetadata(record.Metadata)
 			result.records = append(result.records, record)
 			fetched++
+		}
+		if budget != nil {
+			budget.release(reserve - (len(result.records) - start))
 		}
 		if len(result.records) > start {
 			report(Progress{Event: ProgressPage, Provider: leg.Provider, Records: append([]Record(nil), result.records[start:]...), Fetched: fetched})

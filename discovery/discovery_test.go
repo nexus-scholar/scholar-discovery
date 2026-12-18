@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -499,5 +500,165 @@ func TestRunDoesNotClaimCompletionWhenAPageIsEmptyButMoreRemain(t *testing.T) {
 	notes := result.Legs[0].Notes
 	if len(notes) == 0 || !strings.Contains(notes[len(notes)-1], "ended capped rather than complete") {
 		t.Fatalf("notes = %+v", notes)
+	}
+}
+
+func budgetRecords(prefix string, count int) []Record {
+	records := make([]Record, count)
+	for i := range records {
+		records[i] = Record{
+			ProviderID: fmt.Sprintf("%s-%d", prefix, i+1),
+			Title:      fmt.Sprintf("%s record %d", prefix, i+1),
+		}
+	}
+	return records
+}
+
+func TestPlanRejectsInvalidTotalLimit(t *testing.T) {
+	engine := testEngine(testProvider("open", Capabilities{MaxPageSize: 100, MaxRecords: 1000}))
+	for _, totalLimit := range []int{-1, 1_000_001} {
+		_, err := engine.Plan(Request{Purpose: PurposeHarvest, Query: testQuery(), TotalLimit: totalLimit})
+		var invalid *Invalid
+		if !errors.As(err, &invalid) || invalid.Field != "total_limit" {
+			t.Fatalf("TotalLimit %d error = %v, want Invalid(total_limit)", totalLimit, err)
+		}
+	}
+	for _, totalLimit := range []int{0, 1, 1_000_000} {
+		plan, err := engine.Plan(Request{Purpose: PurposeHarvest, Query: testQuery(), TotalLimit: totalLimit})
+		if err != nil {
+			t.Fatalf("TotalLimit %d refused: %v", totalLimit, err)
+		}
+		if plan.TotalLimit != totalLimit {
+			t.Fatalf("plan TotalLimit = %d, want %d", plan.TotalLimit, totalLimit)
+		}
+	}
+}
+
+func TestRunEnforcesTotalLimitExactlySingleProvider(t *testing.T) {
+	fake := NewFake(budgetRecords("one", 10)...)
+	engine := testEngine(fake)
+	plan, err := engine.Plan(Request{Purpose: PurposeHarvest, Query: testQuery(), Limit: 10, PageSize: 3, TotalLimit: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.TotalLimit != 4 {
+		t.Fatalf("plan TotalLimit = %d, want 4", plan.TotalLimit)
+	}
+	result := engine.Run(context.Background(), plan)
+	if len(result.Records) != 4 || result.Legs[0].Fetched != 4 {
+		t.Fatalf("accepted = %d (leg fetched %d), want exactly 4", len(result.Records), result.Legs[0].Fetched)
+	}
+	if result.Legs[0].Status != LegCapped || result.Status != RunPartial {
+		t.Fatalf("leg/run status = %q/%q, want capped/partial", result.Legs[0].Status, result.Status)
+	}
+	if !result.BudgetExhausted {
+		t.Fatalf("BudgetExhausted = false, want true: %+v", result)
+	}
+	found := false
+	for _, note := range result.Legs[0].Notes {
+		if strings.Contains(note, "run record budget exhausted; leg stopped") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing budget-exhaustion note: %+v", result.Legs[0].Notes)
+	}
+}
+
+func TestRunEnforcesTotalLimitExactlyAcrossConcurrentProviders(t *testing.T) {
+	alpha := NewFake(budgetRecords("alpha", 10)...)
+	alpha.Key = "alpha"
+	beta := NewFake(budgetRecords("beta", 10)...)
+	beta.Key = "beta"
+	engine := testEngine(alpha, beta) // default concurrency
+	plan, err := engine.Plan(Request{Purpose: PurposeHarvest, Query: testQuery(), Limit: 10, PageSize: 3, TotalLimit: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The split across legs is scheduling-dependent; the total is not.
+	for run := 0; run < 10; run++ {
+		result := engine.Run(context.Background(), plan)
+		if len(result.Records) != 7 {
+			t.Fatalf("run %d: accepted = %d, want exactly 7", run, len(result.Records))
+		}
+		if !result.BudgetExhausted {
+			t.Fatalf("run %d: BudgetExhausted = false, want true", run)
+		}
+		if result.Status != RunPartial {
+			t.Fatalf("run %d: status = %q, want partial", run, result.Status)
+		}
+		fetched := 0
+		for _, leg := range result.Legs {
+			fetched += leg.Fetched
+		}
+		if fetched != 7 {
+			t.Fatalf("run %d: leg fetched total = %d, want 7", run, fetched)
+		}
+	}
+}
+
+func TestRunLegCapAloneDoesNotSetBudgetExhausted(t *testing.T) {
+	fake := NewFake(budgetRecords("legcap", 10)...)
+	engine := testEngine(fake)
+	plan, err := engine.Plan(Request{Purpose: PurposeHarvest, Query: testQuery(), Limit: 2, PageSize: 2, TotalLimit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := engine.Run(context.Background(), plan)
+	if len(result.Records) != 2 || result.Legs[0].Status != LegCapped {
+		t.Fatalf("leg cap not enforced alone: %+v", result)
+	}
+	if result.BudgetExhausted {
+		t.Fatalf("BudgetExhausted set by a leg cap alone: %+v", result)
+	}
+	for _, note := range result.Legs[0].Notes {
+		if strings.Contains(note, "run record budget exhausted") {
+			t.Fatalf("leg-cap stop mislabeled as budget exhaustion: %+v", result.Legs[0].Notes)
+		}
+	}
+}
+
+// cancelOnFetchProvider cancels the run context from inside Fetch, while the
+// leg's page reservation is outstanding, and reports the context error.
+type cancelOnFetchProvider struct {
+	descriptor Descriptor
+	cancel     context.CancelFunc
+}
+
+func (p *cancelOnFetchProvider) Describe() Descriptor { return p.descriptor }
+
+func (p *cancelOnFetchProvider) Translate(query Query) (TranslatedQuery, error) {
+	return TranslatedQuery{Provider: p.descriptor.Key, Query: query.Boolean()}, nil
+}
+
+func (p *cancelOnFetchProvider) Fetch(ctx context.Context, _ TranslatedQuery, _ Cursor, _ int) (Batch, error) {
+	p.cancel()
+	return Batch{}, ctx.Err()
+}
+
+func TestRunCancellationWithOutstandingReservationReturns(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	provider := &cancelOnFetchProvider{
+		cancel: cancel,
+		descriptor: Descriptor{
+			Key: "open", Label: "open", Version: "test-v1", Available: true,
+			Purposes:   []string{PurposeHarvest, PurposeExploratory, PurposeRecall},
+			Credential: "not_required", Capabilities: Capabilities{MaxPageSize: 10, MaxRecords: 100},
+		},
+	}
+	engine := testEngine(provider)
+	plan, err := engine.Plan(Request{Purpose: PurposeHarvest, Query: testQuery(), Limit: 10, TotalLimit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cancellation lands during the first fetch, with its reservation
+	// outstanding; the run must release it and return (test completion
+	// proves there is no hang).
+	result := engine.Run(ctx, plan)
+	if result.Status != RunCancelled || result.Legs[0].Status != LegCancelled {
+		t.Fatalf("cancellation not recorded: %+v", result)
+	}
+	if len(result.Records) != 0 || result.BudgetExhausted {
+		t.Fatalf("cancelled run accepted records or claimed exhaustion: %+v", result)
 	}
 }

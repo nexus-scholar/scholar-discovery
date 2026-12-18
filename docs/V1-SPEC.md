@@ -32,7 +32,7 @@ A Go developer can integrate scholarly discovery into an application, understand
 
 ### 3. Execution and results
 
-- Provide blocking execution and page/record progress delivery. Bound concurrency, request count or pages, records, retry attempts, and elapsed time; support context cancellation. Explain whether each limit applies per provider or per run.
+- Provide blocking execution and page/record progress delivery. Bound concurrency, request count or pages, records, retry attempts, and elapsed time; support context cancellation. Explain whether each limit applies per provider or per run. For records, `Limit` is per provider leg and `TotalLimit` is a per-run cap enforced exactly by reservation across concurrent legs; when it stops a leg, that leg is capped and noted and `Result.BudgetExhausted` is true.
 - Provide per-provider statuses, counts, warnings, translated queries, and typed, sanitized errors. A provider failure must not silently discard successful results. Distinguish no matches, incomplete coverage, cancellation, and failure.
 - Progress events identify the provider, event type, and cumulative counts. Document callback ordering, concurrency, backpressure, cancellation, and whether streamed records can later receive duplicate annotations. A final outcome remains available.
 - Support identifier lookup where available. Citation operations may be included only if their behavior and capability differences are documented and tested.
@@ -56,7 +56,7 @@ A Go developer can integrate scholarly discovery into an application, understand
 
 - Define stable, JSON-serializable request, plan, result, capability, progress, and error shapes, with documented field semantics and examples. A future wrapper can publish these as tool schemas without relying on free-form output.
 - Make planning a distinct, side-effect-free operation and network execution explicit. Return structured warnings and source links so a host can inform users and ground downstream work.
-- Support caller-provided budgets for provider count, records, pages/requests, runtime and concurrency; make budget exhaustion machine-readable. The host is responsible for authorization, approvals, quotas, and isolation.
+- Support caller-provided budgets for provider count, records, pages/requests, runtime and concurrency; make budget exhaustion machine-readable. The record budget is the per-run `TotalLimit` (separate from the per-leg `Limit`), enforced exactly across concurrent legs, with exhaustion reported as `Result.BudgetExhausted` plus a capped, noted leg. The host is responsible for authorization, approvals, quotas, and isolation.
 - Treat provider content as untrusted data. Do not execute instructions found in titles, abstracts, links, or error messages. A host that fetches URLs or sends content to a model must apply its own security controls.
 - Do not require an LLM, agent framework, MCP SDK, service, or API key for an AI provider. Building an MCP server is out of scope.
 
