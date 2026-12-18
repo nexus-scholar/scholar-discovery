@@ -507,6 +507,132 @@ func TestDescriptorDeclaresHonestCapabilities(t *testing.T) {
 	}
 }
 
+func TestTranslateTypesPreprintTriviallyTrueAndOthersUnapplied(t *testing.T) {
+	provider := New(Config{Enabled: true})
+	translated, err := provider.Translate(discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+		Types:    []string{"preprint"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(translated.Applied, "types") || contains(translated.Unapplied, "types") {
+		t.Fatalf("types=[preprint] not reported applied: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+	}
+	if !hasNote(translated.Notes, "trivially true") {
+		t.Fatalf("trivially-true disclosure missing: %+v", translated.Notes)
+	}
+	for _, param := range translated.Params {
+		if !strings.HasPrefix(param.Name, "local_") {
+			t.Fatalf("types translation added a non-local param %q; local_* behaviour must stay intact: %+v", param.Name, translated.Params)
+		}
+	}
+
+	for _, types := range [][]string{{"article"}, {"book"}, {"preprint", "dataset"}} {
+		translated, err := provider.Translate(discovery.Query{
+			Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+			Types:    types,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if contains(translated.Applied, "types") || !contains(translated.Unapplied, "types") {
+			t.Fatalf("types=%v not reported unapplied: applied=%v unapplied=%v", types, translated.Applied, translated.Unapplied)
+		}
+		if !hasNote(translated.Notes, "all preprints") {
+			t.Fatalf("types=%v lacked the all-preprints note: %+v", types, translated.Notes)
+		}
+	}
+
+	// An absent types request is reported in neither list.
+	translated, err = provider.Translate(discovery.Query{Concepts: []discovery.Concept{{Terms: []string{"weed"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(translated.Applied, "types") || contains(translated.Unapplied, "types") {
+		t.Fatalf("absent types was reported: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+	}
+}
+
+func TestTranslateSortUnappliedAndRelevanceUnclaimed(t *testing.T) {
+	provider := New(Config{Enabled: true})
+	for _, preset := range []string{"newest", "most_cited"} {
+		translated, err := provider.Translate(discovery.Query{
+			Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+			Sort:     preset,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if contains(translated.Applied, "sort") || !contains(translated.Unapplied, "sort") {
+			t.Fatalf("sort=%q not reported unapplied: applied=%v unapplied=%v", preset, translated.Applied, translated.Unapplied)
+		}
+		if !hasNote(translated.Notes, "no sort parameter") {
+			t.Fatalf("sort=%q lacked the no-sort-parameter note: %+v", preset, translated.Notes)
+		}
+		for _, param := range translated.Params {
+			if !strings.HasPrefix(param.Name, "local_") {
+				t.Fatalf("sort=%q added a non-local param %q: %+v", preset, param.Name, translated.Params)
+			}
+		}
+	}
+
+	// Relevance is claimed in neither list, like the other adapters.
+	translated, err := provider.Translate(discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+		Sort:     "relevance",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(translated.Applied, "sort") || contains(translated.Unapplied, "sort") {
+		t.Fatalf("relevance was claimed: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+	}
+	if !hasNote(translated.Notes, "relevance") {
+		t.Fatalf("relevance note missing: %+v", translated.Notes)
+	}
+
+	translated, err = provider.Translate(discovery.Query{Concepts: []discovery.Concept{{Terms: []string{"weed"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(translated.Applied, "sort") || contains(translated.Unapplied, "sort") {
+		t.Fatalf("absent sort was reported: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+	}
+}
+
+func TestFetchWithUnappliedTypesAndSortStillUsesLocalPlan(t *testing.T) {
+	var path string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		_, _ = w.Write([]byte(envelopeFixture(1, 0,
+			entryFixture("10.1/a", "Weed segmentation", "2024-01-02", ""),
+		)))
+	}))
+	defer server.Close()
+	provider := New(Config{Enabled: true, BaseURL: server.URL})
+	translated, err := provider.Translate(discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"weed"}}},
+		Types:    []string{"article"}, Sort: "newest",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(translated.Unapplied, "types") || !contains(translated.Unapplied, "sort") {
+		t.Fatalf("expected types and sort unapplied: applied=%v unapplied=%v", translated.Applied, translated.Unapplied)
+	}
+	batch, err := provider.Fetch(context.Background(), translated, discovery.Cursor{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Records) != 1 {
+		t.Fatalf("local matching did not run as translated: %+v", batch)
+	}
+	if !strings.HasPrefix(path, "/details/biorxiv/") || strings.Contains(path, "sort") {
+		t.Fatalf("fetch path = %q, want the bare date-window path", path)
+	}
+}
+
 func paramsOf(translated discovery.TranslatedQuery) map[string]string {
 	params := map[string]string{}
 	for _, param := range translated.Params {

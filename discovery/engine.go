@@ -4,17 +4,25 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 type Request struct {
-	Purpose   string   `json:"purpose"`
+	Purpose   string   `json:"purpose,omitempty"`
 	Providers []string `json:"providers,omitempty"`
 	Query     Query    `json:"query"`
-	Limit     int      `json:"limit,omitempty"`
-	PageSize  int      `json:"page_size,omitempty"`
+	// Limit caps accepted records per provider leg (subject to provider and
+	// engine ceilings).
+	Limit int `json:"limit,omitempty"`
+	// TotalLimit caps accepted records across the whole run. Zero means no
+	// run cap; per-leg limits still apply. It must be between 0 and 1000000.
+	TotalLimit int  `json:"total_limit,omitempty"`
+	PageSize   int  `json:"page_size,omitempty"`
+	Strict     bool `json:"strict,omitempty"`
 }
 
 type PlannedLeg struct {
@@ -35,6 +43,9 @@ type Plan struct {
 	Legs      []PlannedLeg `json:"legs"`
 	Warnings  []string     `json:"warnings"`
 	Digest    string       `json:"digest"`
+	// TotalLimit is the validated per-run record cap from the request
+	// (zero means no run cap). Stored so a persisted plan carries its budget.
+	TotalLimit int `json:"total_limit"`
 }
 
 type LegResult struct {
@@ -60,9 +71,13 @@ type Result struct {
 	Legs           []LegResult `json:"legs"`
 	Records        []Record    `json:"records"`
 	DuplicateCount int         `json:"duplicate_count"`
-	Error          string      `json:"error,omitempty"`
-	StartedAt      string      `json:"started_at"`
-	FinishedAt     string      `json:"finished_at"`
+	// BudgetExhausted is true when the per-run record cap (Plan.TotalLimit)
+	// stopped at least one leg. It is false when a leg merely hit its own
+	// per-leg cap, and false when no run cap was set.
+	BudgetExhausted bool   `json:"budget_exhausted,omitempty"`
+	Error           string `json:"error,omitempty"`
+	StartedAt       string `json:"started_at"`
+	FinishedAt      string `json:"finished_at"`
 }
 
 type Engine struct {
@@ -119,7 +134,7 @@ func (e *Engine) Providers() []Descriptor {
 // Plan validates and translates a request without touching the network.
 func (e *Engine) Plan(request Request) (Plan, error) {
 	plan := Plan{Purpose: request.Purpose, Warnings: []string{}}
-	if !ValidPurpose(request.Purpose) {
+	if request.Purpose != "" && !ValidPurpose(request.Purpose) {
 		return plan, invalid("purpose", "use harvest, exploratory or recall")
 	}
 	query := request.Query.Normalize()
@@ -138,6 +153,10 @@ func (e *Engine) Plan(request Request) (Plan, error) {
 	if limit < 1 || limit > 1_000_000 {
 		return plan, invalid("limit", "must be between 1 and 1000000")
 	}
+	if request.TotalLimit < 0 || request.TotalLimit > 1_000_000 {
+		return plan, invalid("total_limit", "must be between 0 and 1000000")
+	}
+	plan.TotalLimit = request.TotalLimit
 	pageSize := request.PageSize
 	if pageSize == 0 {
 		pageSize = DefaultPageSize
@@ -168,7 +187,63 @@ func (e *Engine) Plan(request Request) (Plan, error) {
 		return plan, invalid("providers", "provide at least one provider")
 	}
 	plan.Digest = planDigest(plan)
+	if request.Strict {
+		if err := strictError(plan); err != nil {
+			return plan, err
+		}
+	}
 	return plan, nil
+}
+
+// strictDimensions are the requested semantic dimensions whose absence from a
+// non-skipped leg's translation refuses a strict plan, in reporting order.
+// Structural approximations (for example boolean_operators) are not listed.
+// A sort of "relevance" is the default ordering and counts as a no-op, not a
+// requested dimension (see dimensionRequested), matching the fake provider.
+var strictDimensions = []string{"from_year", "to_year", "year_range", "languages", "open_access", "types", "sort"}
+
+func dimensionRequested(dimension string, query Query) bool {
+	switch dimension {
+	case "from_year":
+		return query.FromYear != nil
+	case "to_year":
+		return query.ToYear != nil
+	case "year_range":
+		return query.FromYear != nil || query.ToYear != nil
+	case "languages":
+		return len(query.Languages) > 0
+	case "open_access":
+		return query.OpenAccess
+	case "types":
+		return len(query.Types) > 0
+	case "sort":
+		return query.Sort != "" && query.Sort != "relevance"
+	}
+	return false
+}
+
+// strictError lists, in leg order, each non-skipped leg that left a requested
+// semantic dimension unapplied, with dimensions in strictDimensions order.
+func strictError(plan Plan) error {
+	offenders := make([]string, 0, len(plan.Legs))
+	for _, leg := range plan.Legs {
+		if leg.Skipped {
+			continue
+		}
+		dimensions := make([]string, 0, len(strictDimensions))
+		for _, dimension := range strictDimensions {
+			if contains(leg.Translated.Unapplied, dimension) && dimensionRequested(dimension, plan.Query) {
+				dimensions = append(dimensions, dimension)
+			}
+		}
+		if len(dimensions) > 0 {
+			offenders = append(offenders, leg.Provider+": "+strings.Join(dimensions, ", "))
+		}
+	}
+	if len(offenders) == 0 {
+		return nil
+	}
+	return invalid("strict", "unapplied requested dimensions: "+strings.Join(offenders, "; "))
 }
 
 func (e *Engine) planLeg(provider Provider, key, purpose string, query Query, limit, pageSize int) PlannedLeg {
@@ -181,7 +256,7 @@ func (e *Engine) planLeg(provider Provider, key, purpose string, query Query, li
 		if leg.SkipReason == "" {
 			leg.SkipReason = "provider is not available"
 		}
-	case !contains(descriptor.Purposes, purpose):
+	case purpose != "" && !contains(descriptor.Purposes, purpose):
 		leg.Skipped = true
 		leg.SkipReason = "provider does not support " + purpose + " requests"
 	}
@@ -337,6 +412,10 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 		concurrency = 4
 	}
 	slots := make(chan struct{}, concurrency)
+	var budget *runBudget
+	if plan.TotalLimit > 0 {
+		budget = &runBudget{remaining: plan.TotalLimit}
+	}
 	var group sync.WaitGroup
 	for index, leg := range plan.Legs {
 		if leg.Skipped {
@@ -353,7 +432,7 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 			defer group.Done()
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			result.Legs[index] = e.runLeg(ctx, provider, leg, report)
+			result.Legs[index] = e.runLeg(ctx, provider, leg, report, budget)
 		}(index, leg, provider)
 	}
 	group.Wait()
@@ -361,12 +440,60 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 		result.Records = append(result.Records, leg.records...)
 	}
 	result.DuplicateCount = annotateDuplicates(result.Records)
+	if budget != nil && budget.isExhausted() {
+		result.BudgetExhausted = true
+	}
 	result.Status, result.Error = runStatus(ctx, result.Legs)
 	result.FinishedAt = timestamp()
 	return result
 }
 
-func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, report func(Progress)) LegResult {
+// runBudget is the shared per-run record budget. remaining counts slots not
+// yet reserved or committed to an accepted record, so the sum of accepted
+// records across legs can never exceed the run cap: a leg reserves slots
+// before fetching a page and releases the unused part after counting how
+// many records it appended from that page.
+type runBudget struct {
+	mu        sync.Mutex
+	remaining int
+	exhausted bool
+}
+
+// reserve takes up to want slots and returns how many were taken (zero when
+// the run budget is empty, which also records exhaustion for the result).
+func (b *runBudget) reserve(want int) int {
+	if want <= 0 {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.remaining <= 0 {
+		b.exhausted = true
+		return 0
+	}
+	if want > b.remaining {
+		want = b.remaining
+	}
+	b.remaining -= want
+	return want
+}
+
+func (b *runBudget) release(unused int) {
+	if unused <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.remaining += unused
+}
+
+func (b *runBudget) isExhausted() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.exhausted
+}
+
+func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, report func(Progress), budget *runBudget) LegResult {
 	result := LegResult{
 		Provider: leg.Provider, Cap: leg.Cap, CapSource: leg.CapSource, PageSize: leg.PageSize,
 		Translated: leg.Translated, Notes: append([]string(nil), leg.Translated.Notes...),
@@ -386,8 +513,27 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 		if remaining := leg.Cap - fetched; remaining > 0 && remaining < size {
 			size = remaining
 		}
+		reserve := 0
+		if budget != nil {
+			want := size
+			if legRemaining := leg.Cap - fetched; legRemaining < want {
+				want = legRemaining
+			}
+			reserve = budget.reserve(want)
+			if reserve == 0 && want > 0 {
+				result.Notes = appendNote(result.Notes, "run record budget exhausted; leg stopped")
+				result.Status = LegCapped
+				break
+			}
+			if reserve > 0 {
+				size = reserve
+			}
+		}
 		batch, err := e.fetch(ctx, provider, leg.Translated, cursor, size)
 		if err != nil {
+			if budget != nil {
+				budget.release(reserve)
+			}
 			failure := AsProviderError(leg.Provider, err)
 			result.Error = failure
 			if ctx.Err() != nil {
@@ -408,6 +554,9 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			if fetched >= leg.Cap {
 				break
 			}
+			if budget != nil && reserve > 0 && len(result.records)-start >= reserve {
+				break
+			}
 			if record.Provider == "" {
 				record.Provider = leg.Provider
 			}
@@ -421,8 +570,12 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 				continue
 			}
 			seenIDs[identity] = true
+			record.Metadata = sanitizeMetadata(record.Metadata)
 			result.records = append(result.records, record)
 			fetched++
+		}
+		if budget != nil {
+			budget.release(reserve - (len(result.records) - start))
 		}
 		if len(result.records) > start {
 			report(Progress{Event: ProgressPage, Provider: leg.Provider, Records: append([]Record(nil), result.records[start:]...), Fetched: fetched})
@@ -587,11 +740,12 @@ func (p Plan) ComputedDigest() string {
 
 func planDigest(plan Plan) string {
 	raw, err := json.Marshal(struct {
-		Purpose   string       `json:"purpose"`
-		Query     Query        `json:"query"`
-		QueryText string       `json:"query_text"`
-		Legs      []PlannedLeg `json:"legs"`
-	}{plan.Purpose, plan.Query, plan.QueryText, plan.Legs})
+		Purpose    string       `json:"purpose"`
+		Query      Query        `json:"query"`
+		QueryText  string       `json:"query_text"`
+		Legs       []PlannedLeg `json:"legs"`
+		TotalLimit int          `json:"total_limit"`
+	}{plan.Purpose, plan.Query, plan.QueryText, plan.Legs, plan.TotalLimit})
 	if err != nil {
 		return ""
 	}
@@ -618,6 +772,90 @@ func contains(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// Bounds for Record.Metadata enforced by sanitizeMetadata on acceptance.
+// A record normally carries metadata from its own provider only, so four
+// providers already allows corroborating sources without letting one
+// record bloat a whole run; eight fields per provider is generous for
+// auxiliary values (bioRxiv uses two); and 200 runes per value comfortably
+// covers DOIs and licence names while keeping metadata from becoming a
+// second, unbounded abstract channel. Excess is dropped deterministically
+// (sorted keys) rather than failing the leg.
+const (
+	maxMetadataProviders       = 4
+	maxMetadataKeysPerProvider = 8
+	maxMetadataValueRunes      = 200
+)
+
+type trimmedKey struct{ key, raw string }
+
+// metadataKeys returns the map keys trimmed, empties dropped, sorted by
+// trimmed key (raw key breaks ties between keys that trim to the same
+// string) so excess dropping in sanitizeMetadata is deterministic.
+func metadataKeys[V any](values map[string]V) []trimmedKey {
+	keys := make([]trimmedKey, 0, len(values))
+	for raw := range values {
+		if key := strings.TrimSpace(raw); key != "" {
+			keys = append(keys, trimmedKey{key: key, raw: raw})
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].key != keys[j].key {
+			return keys[i].key < keys[j].key
+		}
+		return keys[i].raw < keys[j].raw
+	})
+	return keys
+}
+
+// sanitizeMetadata builds a NEW bounded copy of adapter-supplied metadata:
+// keys are trimmed (empties dropped, duplicates after trimming resolved
+// deterministically), values have whitespace collapsed to single spaces
+// (empties dropped) and are truncated to maxMetadataValueRunes. Providers
+// or fields that contribute nothing do not consume the bounds, and no leg
+// note is added: sanitizing never fails. An empty result is nil so the
+// omitempty JSON field disappears.
+func sanitizeMetadata(metadata map[string]map[string]string) map[string]map[string]string {
+	if len(metadata) == 0 {
+		return nil
+	}
+	cleaned := make(map[string]map[string]string, min(len(metadata), maxMetadataProviders))
+	for _, provider := range metadataKeys(metadata) {
+		if len(cleaned) >= maxMetadataProviders {
+			break
+		}
+		if _, seen := cleaned[provider.key]; seen {
+			continue
+		}
+		inner := make(map[string]string, min(len(metadata[provider.raw]), maxMetadataKeysPerProvider))
+		for _, field := range metadataKeys(metadata[provider.raw]) {
+			if len(inner) >= maxMetadataKeysPerProvider {
+				break
+			}
+			if _, seen := inner[field.key]; seen {
+				continue
+			}
+			value := strings.Join(strings.Fields(metadata[provider.raw][field.raw]), " ")
+			if value == "" {
+				continue
+			}
+			if utf8.RuneCountInString(value) > maxMetadataValueRunes {
+				value = strings.TrimSpace(string([]rune(value)[:maxMetadataValueRunes]))
+				if value == "" {
+					continue
+				}
+			}
+			inner[field.key] = value
+		}
+		if len(inner) > 0 {
+			cleaned[provider.key] = inner
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	return cleaned
 }
 
 func timestamp() string {

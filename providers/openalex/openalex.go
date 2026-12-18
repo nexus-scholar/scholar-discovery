@@ -6,6 +6,7 @@ package openalex
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
@@ -104,8 +105,31 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 		filters = append(filters, "is_oa:true")
 		translated.Applied = append(translated.Applied, "open_access")
 	}
-	sort.Strings(translated.Applied)
+	if tokens := normalizedTokens(query.Types); len(tokens) > 0 {
+		mapped, unmapped := mapTypes(tokens)
+		if len(unmapped) == 0 {
+			filters = append(filters, "type:"+strings.Join(mapped, "|"))
+			translated.Applied = append(translated.Applied, "types")
+		} else {
+			translated.Unapplied = append(translated.Unapplied, "types")
+			translated.Notes = append(translated.Notes, fmt.Sprintf("OpenAlex has no matching work type for %s; no type filter was sent", strings.Join(unmapped, ", ")))
+		}
+	}
+	// OpenAlex sorts with "<field>:desc"; a leading minus is rejected (400).
+	// relevance is sent explicitly (relevance_score:desc, which needs an
+	// active search filter — always present above) rather than relying on
+	// the provider default, so Applied always means a sort was sent.
+	sortParam, sortUnapplied, sortNote := openAlexSort(query.Sort)
 	translated.Params = []discovery.Param{{Name: "filter", Value: strings.Join(filters, ",")}}
+	if sortParam != "" {
+		translated.Params = append(translated.Params, discovery.Param{Name: "sort", Value: sortParam})
+		translated.Applied = append(translated.Applied, "sort")
+	}
+	if sortUnapplied {
+		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Notes = append(translated.Notes, sortNote)
+	}
+	sort.Strings(translated.Applied)
 	return translated, nil
 }
 
@@ -312,6 +336,60 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// openAlexWorkTypes is the closed discovery vocabulary mapped onto
+// OpenAlex work types, which carry the same six values (see the OpenAlex
+// work-types vocabulary). Tokens outside the closed vocabulary have no
+// mapping and make the whole dimension unapplied.
+var openAlexWorkTypes = map[string]string{
+	"article": "article", "book": "book", "dataset": "dataset",
+	"dissertation": "dissertation", "preprint": "preprint", "review": "review",
+}
+
+// mapTypes returns the OpenAlex type values for the requested tokens in
+// request order, plus every token with no mapping.
+func mapTypes(tokens []string) (mapped, unmapped []string) {
+	for _, token := range tokens {
+		if value, ok := openAlexWorkTypes[token]; ok {
+			mapped = append(mapped, value)
+		} else {
+			unmapped = append(unmapped, token)
+		}
+	}
+	return mapped, unmapped
+}
+
+// openAlexSort resolves a sort preset to its OpenAlex sort value. An empty
+// preset sends nothing and reports neither applied nor unapplied; an
+// unknown preset is unapplied with an explanatory note.
+func openAlexSort(preset string) (value string, unapplied bool, note string) {
+	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "":
+		return "", false, ""
+	case "relevance":
+		return "relevance_score:desc", false, ""
+	case "newest":
+		return "publication_date:desc", false, ""
+	case "most_cited":
+		return "cited_by_count:desc", false, ""
+	default:
+		return "", true, fmt.Sprintf("OpenAlex has no sort for preset %q; no sort was sent", strings.TrimSpace(preset))
+	}
+}
+
+// normalizedTokens lowercases and deduplicates tokens without reordering.
+func normalizedTokens(tokens []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, token := range tokens {
+		token = strings.ToLower(strings.TrimSpace(token))
+		if token != "" && !seen[token] {
+			seen[token] = true
+			out = append(out, token)
+		}
+	}
+	return out
 }
 
 func invalidResponse(message string) error {

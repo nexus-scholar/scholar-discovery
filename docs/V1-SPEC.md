@@ -24,15 +24,15 @@ A Go developer can integrate scholarly discovery into an application, understand
 
 ### 2. Structured queries and planning
 
-- Support a portable structured scholarly query with concept terms, AND/OR grouping, year range, language, and open-access filtering where providers support them.
+- Support a portable structured scholarly query with concept terms, AND/OR grouping, year range, language, open-access, and publication-type filtering where providers support them. Publication types use the closed vocabulary `article`, `book`, `dataset`, `dissertation`, `preprint`, and `review`. Sorting uses the presets `relevance` (the default when unset), `newest`, and `most_cited`.
 - Produce a plan without network calls: selected providers, translated query, effective limits, applied and unapplied filters, and warnings. Translation must report meaningful changes.
-- Support **strict** mode, which refuses execution when requested semantics cannot be represented, and **best-effort** mode, which proceeds with explicit per-provider warnings. Define precisely which translation changes trigger refusal and test them.
-- Decouple the public search operation from Nexus-specific purpose categories; if presets remain, they are optional conveniences rather than a prerequisite.
+- Support **strict** mode (`Request.Strict`), which refuses planning when requested semantics cannot be represented, and **best-effort** mode (the default), which proceeds with explicit per-provider warnings. Strict planning returns the populated plan with a structured `Invalid` error on field `strict` naming each offending provider and its dimensions. The trigger dimensions are `from_year`, `to_year`, `year_range`, `languages`, `open_access`, `types`, and `sort`; a `sort` of `relevance` is the default no-op and does not trigger. Structural approximations such as `boolean_operators` and skipped legs do not trigger refusal.
+- Decouple the public search operation from Nexus-specific purpose categories; if presets remain, they are optional conveniences rather than a prerequisite. Purpose is optional: an empty purpose is valid, disables per-provider purpose gating, and lets all selected available providers run; a non-empty purpose keeps its existing validation and gating.
 - Validate inputs and report structured, actionable errors. Query and safety limits have documented defaults; application-configurable limits must not override upstream hard limits.
 
 ### 3. Execution and results
 
-- Provide blocking execution and page/record progress delivery. Bound concurrency, request count or pages, records, retry attempts, and elapsed time; support context cancellation. Explain whether each limit applies per provider or per run.
+- Provide blocking execution and page/record progress delivery. Bound concurrency, request count or pages, records, retry attempts, and elapsed time; support context cancellation. Explain whether each limit applies per provider or per run. For records, `Limit` is per provider leg and `TotalLimit` is a per-run cap enforced exactly by reservation across concurrent legs; when it stops a leg, that leg is capped and noted and `Result.BudgetExhausted` is true.
 - Provide per-provider statuses, counts, warnings, translated queries, and typed, sanitized errors. A provider failure must not silently discard successful results. Distinguish no matches, incomplete coverage, cancellation, and failure.
 - Progress events identify the provider, event type, and cumulative counts. Document callback ordering, concurrency, backpressure, cancellation, and whether streamed records can later receive duplicate annotations. A final outcome remains available.
 - Support identifier lookup where available. Citation operations may be included only if their behavior and capability differences are documented and tested.
@@ -43,7 +43,7 @@ A Go developer can integrate scholarly discovery into an application, understand
 - Offer a documented normalized scholarly record with stable source/provider identity, identifiers, title, authors, publication information, links, and other fields supported consistently enough to be useful.
 - Represent unknown values distinctly from negative values, especially open-access status. Never fabricate missing metadata.
 - Preserve at least record-level provider provenance and retrieval context. Clearly distinguish this from field-level provenance, which is deferred.
-- Provide a bounded, opt-in path for provider-specific metadata if it can be done safely and consistently; otherwise defer it explicitly rather than claiming it exists.
+- Provide a bounded path for provider-specific metadata through `Record.Metadata` (outer key: provider key; inner keys: snake_case field names; values: single-line strings, `json:"metadata,omitempty"`). The engine sanitizes metadata on record acceptance for every adapter, including custom ones: keys are trimmed and empties dropped, value whitespace is collapsed, and counts/lengths are capped (4 providers, 8 fields per provider, 200 runes per value; excess dropped deterministically, never failing a leg). bioRxiv populates `published_doi` and `license` when present upstream. This record-level path does not replace the deferred field-level provenance above.
 
 ### 5. Configuration and transport
 
@@ -56,7 +56,7 @@ A Go developer can integrate scholarly discovery into an application, understand
 
 - Define stable, JSON-serializable request, plan, result, capability, progress, and error shapes, with documented field semantics and examples. A future wrapper can publish these as tool schemas without relying on free-form output.
 - Make planning a distinct, side-effect-free operation and network execution explicit. Return structured warnings and source links so a host can inform users and ground downstream work.
-- Support caller-provided budgets for provider count, records, pages/requests, runtime and concurrency; make budget exhaustion machine-readable. The host is responsible for authorization, approvals, quotas, and isolation.
+- Support caller-provided budgets for provider count, records, pages/requests, runtime and concurrency; make budget exhaustion machine-readable. The record budget is the per-run `TotalLimit` (separate from the per-leg `Limit`), enforced exactly across concurrent legs, with exhaustion reported as `Result.BudgetExhausted` plus a capped, noted leg. The host is responsible for authorization, approvals, quotas, and isolation.
 - Treat provider content as untrusted data. Do not execute instructions found in titles, abstracts, links, or error messages. A host that fetches URLs or sends content to a model must apply its own security controls.
 - Do not require an LLM, agent framework, MCP SDK, service, or API key for an AI provider. Building an MCP server is out of scope.
 

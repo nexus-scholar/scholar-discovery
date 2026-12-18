@@ -232,3 +232,117 @@ func TestDescriptorDisablesLiveAccessWithoutConfiguration(t *testing.T) {
 		t.Fatalf("resolve capabilities = %+v, want both set", caps)
 	}
 }
+
+func TestTranslateTypesAndSort(t *testing.T) {
+	provider := New(Config{Enabled: true})
+	base := func() discovery.Query {
+		return discovery.Query{Concepts: []discovery.Concept{{Terms: []string{"uav"}}}}
+	}
+	paramsOf := func(translated discovery.TranslatedQuery) map[string]string {
+		params := map[string]string{}
+		for _, param := range translated.Params {
+			params[param.Name] = param.Value
+		}
+		return params
+	}
+
+	query := base()
+	query.Types = []string{"article", "review"}
+	query.Sort = "newest"
+	translated, err := provider.Translate(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(translated.Applied, "types") || !contains(translated.Applied, "sort") {
+		t.Fatalf("applied = %+v, want types and sort", translated.Applied)
+	}
+	params := paramsOf(translated)
+	if !strings.Contains(params["filter"], "type:article|review") {
+		t.Fatalf("filter = %q, want type:article|review", params["filter"])
+	}
+	if params["sort"] != "publication_date:desc" {
+		t.Fatalf("sort param = %q, want publication_date:desc", params["sort"])
+	}
+
+	for preset, want := range map[string]string{
+		"relevance":  "relevance_score:desc",
+		"most_cited": "cited_by_count:desc",
+	} {
+		query := base()
+		query.Sort = preset
+		translated, err := provider.Translate(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !contains(translated.Applied, "sort") || paramsOf(translated)["sort"] != want {
+			t.Fatalf("preset %q translated=%+v params=%+v", preset, translated, translated.Params)
+		}
+	}
+
+	// Out-of-vocabulary tokens/presets are rejected by Query.Validate before
+	// translation. OpenAlex maps every in-vocabulary type token, so the
+	// whole-dimension Unapplied path is unreachable for Types here; the
+	// closed vocabulary is the guard (see core contract tests).
+	query = base()
+	query.Types = []string{"article", "bogus"}
+	query.Sort = "oldest"
+	if _, err := provider.Translate(query); err == nil {
+		t.Fatal("expected validation error for out-of-vocabulary type/sort")
+	}
+
+	// No types or sort requested reports neither dimension.
+	translated, err = provider.Translate(base())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(translated.Applied, "types") || contains(translated.Applied, "sort") ||
+		contains(translated.Unapplied, "types") || contains(translated.Unapplied, "sort") {
+		t.Fatalf("absent dimensions reported: applied=%+v unapplied=%+v", translated.Applied, translated.Unapplied)
+	}
+}
+
+func TestFetchSendsTypeFilterAndSort(t *testing.T) {
+	var seen url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.URL.Query()
+		_, _ = w.Write([]byte(worksFixture))
+	}))
+	defer server.Close()
+
+	provider := New(Config{Enabled: true, BaseURL: server.URL})
+	query := discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"uav"}}},
+		Types:    []string{"dataset"}, Sort: "most_cited",
+	}
+	translated, err := provider.Translate(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.Fetch(context.Background(), translated, discovery.Cursor{}, 10); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(seen.Get("filter"), "type:dataset") {
+		t.Fatalf("filter = %q, want type:dataset", seen.Get("filter"))
+	}
+	if seen.Get("sort") != "cited_by_count:desc" {
+		t.Fatalf("sort = %q, want cited_by_count:desc", seen.Get("sort"))
+	}
+}
+
+func contains(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNote(notes []string, fragment string) bool {
+	for _, note := range notes {
+		if strings.Contains(note, fragment) {
+			return true
+		}
+	}
+	return false
+}

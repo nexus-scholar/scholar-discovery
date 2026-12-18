@@ -94,6 +94,16 @@ type Query struct {
 	ToYear     *int      `json:"to_year,omitempty"`
 	Languages  []string  `json:"languages,omitempty"`
 	OpenAccess bool      `json:"open_access,omitempty"`
+	// Types filters by publication type from the closed library vocabulary
+	// (article, book, dataset, dissertation, preprint, review). Multiple
+	// types are alternatives (OR): where a provider applies the dimension,
+	// a record matches any one of them.
+	Types []string `json:"types,omitempty"`
+	// Sort is a preset ordering: "" or "relevance" (provider default),
+	// "newest" (publication date descending) or "most_cited" (citation
+	// count descending). Orderings are not equivalent across providers;
+	// unsupported presets are reported Unapplied per leg.
+	Sort string `json:"sort,omitempty"`
 }
 
 // Boolean renders the query deterministically. Terms containing whitespace are
@@ -169,11 +179,23 @@ func (q Query) Validate() error {
 			return invalid(fmt.Sprintf("query.languages[%d]", i), "use an ISO 639 language code")
 		}
 	}
+	for i, publicationType := range q.Types {
+		switch strings.ToLower(strings.TrimSpace(publicationType)) {
+		case "article", "book", "dataset", "dissertation", "preprint", "review":
+		default:
+			return invalid(fmt.Sprintf("query.types[%d]", i), "use article, book, dataset, dissertation, preprint or review")
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(q.Sort)) {
+	case "", "relevance", "newest", "most_cited":
+	default:
+		return invalid("query.sort", "use relevance, newest or most_cited")
+	}
 	return nil
 }
 
-// Normalize lowercases language codes, uppercases operators and drops duplicate
-// languages without reordering terms.
+// Normalize lowercases language codes and publication types, drops duplicates
+// without reordering, uppercases operators and lowercases sort.
 func (q Query) Normalize() Query {
 	out := q
 	out.Languages = nil
@@ -185,6 +207,16 @@ func (q Query) Normalize() Query {
 			out.Languages = append(out.Languages, code)
 		}
 	}
+	out.Types = nil
+	seenTypes := map[string]bool{}
+	for _, publicationType := range q.Types {
+		token := strings.ToLower(strings.TrimSpace(publicationType))
+		if token != "" && !seenTypes[token] {
+			seenTypes[token] = true
+			out.Types = append(out.Types, token)
+		}
+	}
+	out.Sort = strings.ToLower(strings.TrimSpace(q.Sort))
 	out.Concepts = make([]Concept, len(q.Concepts))
 	for i, concept := range q.Concepts {
 		operator := strings.ToUpper(strings.TrimSpace(concept.Operator))
@@ -270,10 +302,17 @@ type Record struct {
 	// claim), while a non-nil pointer is the provider's answer (true = open
 	// access, false = not open access). It marshals as explicit null when
 	// unknown, so a missing value is never fabricated as false.
-	OpenAccess  *bool  `json:"open_access"`
-	URL         string `json:"url,omitempty"`
-	Duplicate   bool   `json:"duplicate,omitempty"`
-	DuplicateOf string `json:"duplicate_of,omitempty"`
+	OpenAccess *bool  `json:"open_access"`
+	URL        string `json:"url,omitempty"`
+	// Metadata holds bounded provider-specific values: outer keys are
+	// provider keys, inner keys are snake_case field names and values are
+	// single-line strings. Values are untrusted provider data, not
+	// instructions. The engine sanitizes Metadata on record acceptance
+	// for every adapter (including custom ones), so a record that carries
+	// no usable metadata leaves this nil and it is omitted from JSON.
+	Metadata    map[string]map[string]string `json:"metadata,omitempty"`
+	Duplicate   bool                         `json:"duplicate,omitempty"`
+	DuplicateOf string                       `json:"duplicate_of,omitempty"`
 }
 
 type Batch struct {

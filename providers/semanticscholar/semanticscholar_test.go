@@ -400,3 +400,126 @@ func hasNote(notes []string, fragment string) bool {
 	}
 	return false
 }
+
+func paramsOf(translated discovery.TranslatedQuery) map[string]string {
+	params := map[string]string{}
+	for _, param := range translated.Params {
+		params[param.Name] = param.Value
+	}
+	return params
+}
+
+func TestTranslateTypesAndSort(t *testing.T) {
+	provider := New(Config{Enabled: true})
+	base := func() discovery.Query {
+		return discovery.Query{Concepts: []discovery.Concept{{Terms: []string{"uav"}}}}
+	}
+
+	query := base()
+	query.Types = []string{"article", "review"}
+	query.Sort = "most_cited"
+	translated, err := provider.Translate(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(translated.Applied, "types") || !contains(translated.Applied, "sort") {
+		t.Fatalf("applied = %+v, want types and sort", translated.Applied)
+	}
+	params := paramsOf(translated)
+	if params["publicationTypes"] != "JournalArticle,Review" {
+		t.Fatalf("publicationTypes = %q, want JournalArticle,Review", params["publicationTypes"])
+	}
+	if params["sort"] != "citationCount:desc" {
+		t.Fatalf("sort = %q, want citationCount:desc", params["sort"])
+	}
+
+	query = base()
+	query.Sort = "newest"
+	translated, err = provider.Translate(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(translated.Applied, "sort") || paramsOf(translated)["sort"] != "publicationDate:desc" {
+		t.Fatalf("newest not applied as publicationDate:desc: %+v params=%+v", translated, translated.Params)
+	}
+
+	// dissertation and preprint have no publicationTypes value; either
+	// blocks the whole dimension with no partial filter.
+	for _, types := range [][]string{{"dissertation"}, {"article", "preprint"}} {
+		query := base()
+		query.Types = types
+		translated, err := provider.Translate(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !contains(translated.Unapplied, "types") || contains(translated.Applied, "types") {
+			t.Fatalf("types %v: applied=%+v unapplied=%+v", types, translated.Applied, translated.Unapplied)
+		}
+		if _, sent := paramsOf(translated)["publicationTypes"]; sent {
+			t.Fatalf("types %v sent a partial publicationTypes filter: %+v", types, paramsOf(translated))
+		}
+	}
+
+	// The bulk endpoint has no relevance ordering; its default is
+	// paperId ascending, so relevance is unapplied, not silently met.
+	query = base()
+	query.Sort = "relevance"
+	translated, err = provider.Translate(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(translated.Unapplied, "sort") || contains(translated.Applied, "sort") {
+		t.Fatalf("relevance: applied=%+v unapplied=%+v", translated.Applied, translated.Unapplied)
+	}
+	if _, sent := paramsOf(translated)["sort"]; sent {
+		t.Fatalf("relevance sent a sort param: %+v", paramsOf(translated))
+	}
+	if !hasNote(translated.Notes, "no relevance") {
+		t.Fatalf("expected a no-relevance note: %+v", translated.Notes)
+	}
+
+	// Unknown sort presets are rejected by Query.Validate before translation.
+	query = base()
+	query.Sort = "oldest"
+	if _, err := provider.Translate(query); err == nil {
+		t.Fatal("expected validation error for unknown sort preset")
+	}
+
+	// No types or sort requested reports neither dimension.
+	translated, err = provider.Translate(base())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(translated.Applied, "types") || contains(translated.Applied, "sort") ||
+		contains(translated.Unapplied, "types") || contains(translated.Unapplied, "sort") {
+		t.Fatalf("absent dimensions reported: applied=%+v unapplied=%+v", translated.Applied, translated.Unapplied)
+	}
+}
+
+func TestFetchSendsPublicationTypesAndSort(t *testing.T) {
+	var seen url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.URL.Query()
+		_, _ = w.Write([]byte(searchFixture))
+	}))
+	defer server.Close()
+
+	provider := New(Config{Enabled: true, BaseURL: server.URL})
+	query := discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"uav"}}},
+		Types:    []string{"dataset", "book"}, Sort: "newest",
+	}
+	translated, err := provider.Translate(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.Fetch(context.Background(), translated, discovery.Cursor{}, 10); err != nil {
+		t.Fatal(err)
+	}
+	if seen.Get("publicationTypes") != "Dataset,Book" {
+		t.Fatalf("publicationTypes = %q, want Dataset,Book", seen.Get("publicationTypes"))
+	}
+	if seen.Get("sort") != "publicationDate:desc" {
+		t.Fatalf("sort = %q, want publicationDate:desc", seen.Get("sort"))
+	}
+}

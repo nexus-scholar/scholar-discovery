@@ -6,6 +6,7 @@ package crossref
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"html"
 	"net/http"
 	"net/url"
@@ -87,6 +88,20 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 		filters = append(filters, "until-pub-date:"+strconv.Itoa(*query.ToYear)+"-12-31")
 		translated.Applied = append(translated.Applied, "to_year")
 	}
+	if tokens := normalizedTokens(query.Types); len(tokens) > 0 {
+		mapped, unmapped := mapTypes(tokens)
+		if len(unmapped) == 0 {
+			// Repeating a filter name ORs its values, so each mapped
+			// type gets its own type: entry in the one filter param.
+			for _, value := range mapped {
+				filters = append(filters, "type:"+value)
+			}
+			translated.Applied = append(translated.Applied, "types")
+		} else {
+			translated.Unapplied = append(translated.Unapplied, "types")
+			translated.Notes = append(translated.Notes, fmt.Sprintf("Crossref cannot express requested type(s) %s with its type filter; no type filter was sent", strings.Join(unmapped, ", ")))
+		}
+	}
 	if len(query.Languages) > 0 {
 		translated.Unapplied = append(translated.Unapplied, "languages")
 		translated.Notes = append(translated.Notes, "Crossref cannot filter by language; the requested languages remain plan metadata")
@@ -99,6 +114,19 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 	if len(filters) > 0 {
 		translated.Params = append(translated.Params, discovery.Param{Name: "filter", Value: strings.Join(filters, ",")})
 	}
+	// Sort presets that Crossref allows with cursors ride in Params, so
+	// Fetch resends them on every cursor page. Date sorts are rejected
+	// with cursors (400) and this adapter always cursor-pages, so the
+	// newest preset is unapplied rather than sent.
+	if field, order, unapplied, note := crossrefSort(query.Sort); field != "" {
+		translated.Params = append(translated.Params,
+			discovery.Param{Name: "sort", Value: field},
+			discovery.Param{Name: "order", Value: order})
+		translated.Applied = append(translated.Applied, "sort")
+	} else if unapplied {
+		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Notes = append(translated.Notes, note)
+	}
 	return translated, nil
 }
 
@@ -110,7 +138,9 @@ func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQue
 	// all original parameters, next-cursor changes per page, and cursors
 	// cannot combine with issued/published sorting. Rebuilding from
 	// translated.Params (+rows/select/mailto) on every Fetch, reading
-	// next-cursor below, and never sending sort complies with all three.
+	// next-cursor below, and never sending a date sort complies with all
+	// three; Translate sends only cursor-compatible sorts (relevance,
+	// is-referenced-by-count), which ride in Params and so are resent.
 	values := url.Values{}
 	for _, param := range translated.Params {
 		values.Set(param.Name, param.Value)
@@ -272,6 +302,67 @@ func (p *Provider) mailto() string {
 		return ""
 	}
 	return strings.TrimSpace(p.config.Mailto())
+}
+
+// crossrefTypes maps closed-vocabulary tokens onto Crossref type IDs
+// (the /types vocabulary used by the type: filter). preprint has no exact
+// mapping: posted-content also covers letters, blogs and posters, and its
+// preprint subtype is not filterable. review has none either: Crossref
+// has no review type (peer-review is a review of one work, not a survey).
+// Tokens outside the closed vocabulary likewise have no mapping, and any
+// unmapped token makes the whole dimension unapplied.
+var crossrefTypes = map[string]string{
+	"article": "journal-article", "book": "book", "dataset": "dataset",
+	"dissertation": "dissertation",
+}
+
+// mapTypes returns the Crossref type IDs for the requested tokens in
+// request order, plus every token with no mapping.
+func mapTypes(tokens []string) (mapped, unmapped []string) {
+	for _, token := range tokens {
+		if value, ok := crossrefTypes[token]; ok {
+			mapped = append(mapped, value)
+		} else {
+			unmapped = append(unmapped, token)
+		}
+	}
+	return mapped, unmapped
+}
+
+// crossrefSort resolves a sort preset to Crossref sort/order params. The
+// Swagger docs list relevance and is-referenced-by-count as supported
+// sorts and name only issued/published/published-print/published-online
+// as incompatible with cursors, so those two presets are sent (and
+// resent on every cursor page via Params). newest would need a date
+// sort, which cursors reject with 400, so it is unapplied. An empty
+// preset reports neither applied nor unapplied.
+func crossrefSort(preset string) (field, order string, unapplied bool, note string) {
+	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "":
+		return "", "", false, ""
+	case "relevance":
+		return "relevance", "desc", false, ""
+	case "most_cited":
+		return "is-referenced-by-count", "desc", false, ""
+	case "newest":
+		return "", "", true, "Crossref rejects cursors combined with issued/published sorting (HTTP 400) and this adapter always cursor-pages, so newest-first ordering cannot be sent"
+	default:
+		return "", "", true, fmt.Sprintf("Crossref has no sort for preset %q; no sort was sent", strings.TrimSpace(preset))
+	}
+}
+
+// normalizedTokens lowercases and deduplicates tokens without reordering.
+func normalizedTokens(tokens []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, token := range tokens {
+		token = strings.ToLower(strings.TrimSpace(token))
+		if token != "" && !seen[token] {
+			seen[token] = true
+			out = append(out, token)
+		}
+	}
+	return out
 }
 
 func invalidResponse(message string) error {

@@ -297,3 +297,154 @@ func contains(values []string, want string) bool {
 	}
 	return false
 }
+
+func paramsOf(translated discovery.TranslatedQuery) map[string]string {
+	params := map[string]string{}
+	for _, param := range translated.Params {
+		params[param.Name] = param.Value
+	}
+	return params
+}
+
+func hasNote(notes []string, fragment string) bool {
+	for _, note := range notes {
+		if strings.Contains(note, fragment) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestTranslateTypesAndSort(t *testing.T) {
+	provider := New(Config{Enabled: true})
+	base := func() discovery.Query {
+		return discovery.Query{Concepts: []discovery.Concept{{Terms: []string{"uav"}}}}
+	}
+
+	query := base()
+	query.Types = []string{"article", "dataset"}
+	query.Sort = "most_cited"
+	translated, err := provider.Translate(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(translated.Applied, "types") || !contains(translated.Applied, "sort") {
+		t.Fatalf("applied = %+v, want types and sort", translated.Applied)
+	}
+	params := paramsOf(translated)
+	if params["filter"] != "type:journal-article,type:dataset" {
+		t.Fatalf("filter = %q, want repeated type entries", params["filter"])
+	}
+	if params["sort"] != "is-referenced-by-count" || params["order"] != "desc" {
+		t.Fatalf("sort params = %+v, want is-referenced-by-count/desc", params)
+	}
+
+	query = base()
+	query.Sort = "relevance"
+	translated, err = provider.Translate(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(translated.Applied, "sort") || paramsOf(translated)["sort"] != "relevance" {
+		t.Fatalf("relevance not applied: %+v params=%+v", translated, translated.Params)
+	}
+
+	// preprint has no exact Crossref type (posted-content is broader and
+	// its subtype is unfilterable) and review has none at all; either
+	// blocks the whole dimension with no partial filter.
+	for _, types := range [][]string{{"preprint"}, {"article", "review"}} {
+		query := base()
+		query.Types = types
+		translated, err := provider.Translate(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !contains(translated.Unapplied, "types") || contains(translated.Applied, "types") {
+			t.Fatalf("types %v: applied=%+v unapplied=%+v", types, translated.Applied, translated.Unapplied)
+		}
+		if strings.Contains(paramsOf(translated)["filter"], "type:") {
+			t.Fatalf("types %v sent a partial type filter: %q", types, paramsOf(translated)["filter"])
+		}
+	}
+
+	// newest would need a date sort, which Crossref rejects with
+	// cursors; the adapter always cursor-pages, so it is unapplied and
+	// no sort param is sent.
+	query = base()
+	query.Sort = "newest"
+	translated, err = provider.Translate(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(translated.Unapplied, "sort") || contains(translated.Applied, "sort") {
+		t.Fatalf("newest: applied=%+v unapplied=%+v", translated.Applied, translated.Unapplied)
+	}
+	if _, sent := paramsOf(translated)["sort"]; sent {
+		t.Fatalf("newest sent a sort param: %+v", paramsOf(translated))
+	}
+	if !hasNote(translated.Notes, "cursor") {
+		t.Fatalf("expected a cursor note for newest: %+v", translated.Notes)
+	}
+
+	// Unknown sort presets are rejected by Query.Validate before translation.
+	query = base()
+	query.Sort = "oldest"
+	if _, err := provider.Translate(query); err == nil {
+		t.Fatal("expected validation error for unknown sort preset")
+	}
+
+	// No types or sort requested reports neither dimension.
+	translated, err = provider.Translate(base())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(translated.Applied, "types") || contains(translated.Applied, "sort") ||
+		contains(translated.Unapplied, "types") || contains(translated.Unapplied, "sort") {
+		t.Fatalf("absent dimensions reported: applied=%+v unapplied=%+v", translated.Applied, translated.Unapplied)
+	}
+}
+
+func TestFetchSendsTypeFilterAndSortOnEveryCursorPage(t *testing.T) {
+	var requests []url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		requests = append(requests, query)
+		if query.Get("cursor") == "*" {
+			_, _ = w.Write([]byte(`{"message":{"total-results":2,"next-cursor":"page-2","items":[{"DOI":"10.1/one","title":["One"]},{"DOI":"10.1/two","title":["Two"]}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"message":{"total-results":2,"next-cursor":"page-3","items":[{"DOI":"10.1/three","title":["Three"]}]}}`))
+	}))
+	defer server.Close()
+
+	provider := New(Config{Enabled: true, BaseURL: server.URL})
+	query := discovery.Query{
+		Concepts: []discovery.Concept{{Terms: []string{"uav"}}},
+		Types:    []string{"article"}, Sort: "most_cited",
+	}
+	translated, err := provider.Translate(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := provider.Fetch(context.Background(), translated, discovery.Cursor{}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !batch.HasMore {
+		t.Fatalf("expected a second page: %+v", batch)
+	}
+	if _, err := provider.Fetch(context.Background(), translated, batch.Next, 2); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("requests = %d, want 2", len(requests))
+	}
+	for i, seen := range requests {
+		if !strings.Contains(seen.Get("filter"), "type:journal-article") {
+			t.Fatalf("page %d filter = %q, want type:journal-article", i, seen.Get("filter"))
+		}
+		if seen.Get("sort") != "is-referenced-by-count" || seen.Get("order") != "desc" {
+			t.Fatalf("page %d sort/order not resent: %v", i, seen)
+		}
+	}
+}

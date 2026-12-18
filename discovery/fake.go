@@ -67,7 +67,7 @@ func (f *Fake) Translate(q Query) (TranslatedQuery, error) {
 		Applied:  []string{"concepts"},
 	}
 	if len(q.Languages) > 0 {
-		translated.Unapplied = append(translated.Unapplied, "language")
+		translated.Unapplied = append(translated.Unapplied, "languages")
 		translated.Notes = append(translated.Notes, "fake provider records the requested languages but does not filter by them")
 	}
 	if q.FromYear != nil || q.ToYear != nil {
@@ -77,6 +77,16 @@ func (f *Fake) Translate(q Query) (TranslatedQuery, error) {
 	if q.OpenAccess {
 		translated.Unapplied = append(translated.Unapplied, "open_access")
 		translated.Notes = append(translated.Notes, "fake provider records the open-access request but does not filter by it")
+	}
+	if len(q.Types) > 0 {
+		translated.Unapplied = append(translated.Unapplied, "types")
+		translated.Notes = append(translated.Notes, "fake provider records the requested types but does not filter by them")
+	}
+	// Relevance is the default ordering, so it is treated as applied (a no-op)
+	// rather than reported unapplied; any other requested sort is not applied.
+	if sort := strings.ToLower(strings.TrimSpace(q.Sort)); sort != "" && sort != "relevance" {
+		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Notes = append(translated.Notes, "fake provider records the requested sort order but does not apply it")
 	}
 	return translated, nil
 }
