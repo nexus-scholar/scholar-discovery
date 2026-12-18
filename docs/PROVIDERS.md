@@ -17,5 +17,5 @@ Maintain one public [filter and sort matrix](../guide/sources.md), [identifier t
 - Check `Strict` against requested `from_year`, `to_year`, `year_range`, `languages`, `open_access`, `types` and `sort`. Explicit relevance, structural approximations and skipped legs do not trigger refusal.
 - Exercise page two: resend Crossref parameters, follow tokens for OpenAlex and Semantic Scholar, and advance offsets for the other three. Distinguish source totals from local matches.
 - Check arXiv submission-year filtering and bioRxiv local matching with sparse results. A scan limit can stop collection below the record cap.
-- Keep access unknown when absent. Verify bioRxiv `published_doi` and `license` with missing and sentinel values. Search ingestion bounds metadata; direct lookups and citation reads bypass that acceptance loop.
+- Keep access unknown when absent. Verify bioRxiv `published_doi` and `license` with missing and sentinel values. Check metadata bounds in search, `Engine.Resolve` and built-in citation reads. Direct custom adapter calls require separate validation.
 - Check both citation directions independently. OpenAlex resolves the seed before reading edges; Semantic Scholar retains unknown years with a warning when filtering locally.

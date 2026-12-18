@@ -65,13 +65,17 @@ beta matches alpha:1
 
 ## Add your own collection
 
-Implement `discovery.Provider` for an institutional index. Register it with `registry.Register(source)` before planning.
+Implement `discovery.Provider` for an institutional index. Register it with `registry.Register(source)` before planning. Keep the registry stable through execution: `Run` sends stored translations to the provider registered under each key at execution time.
+
+Configure the engine before sharing it. Concurrent searches can use an unchanged engine, provided your adapters, credential lookups and retry functions are safe to call concurrently. Progress callbacks are serialized within one run; separate runs may call the same function simultaneously.
 
 1. `Describe() discovery.Descriptor` supplies a unique key, availability, supported purposes, limits and capabilities. Set `OptIn` for explicit selection. Reusing a key replaces the previous source in its original position.
 2. `Translate(discovery.Query) (discovery.TranslatedQuery, error)` builds deterministic parameters offline. Report unsupported dimensions in `Unapplied` and explain changes in `Notes`. Strict planning relies on these disclosures.
 3. `Fetch(context.Context, discovery.TranslatedQuery, discovery.Cursor, int) (discovery.Batch, error)` executes the translation. Respect cancellation, bound responses, supply stable IDs and advance `Next` whenever `HasMore` is true. Omit unknown totals.
 
 For identifier lookup, implement `discovery.Resolver` and declare supported identifiers. For citation reads, implement `discovery.CitationProvider` and declare each supported direction. Return safe `ProviderError` messages without raw responses, URLs or keys.
+
+Direct calls to custom `Fetch` and `CitationPage` implementations bypass engine ingestion. Apply `r.Metadata = discovery.SanitizeMetadata(r.Metadata)` and validate the remaining fields before retaining records.
 
 Test the adapter against a local HTTP server. Compare outgoing parameters with the plan, check the second page, and simulate missing fields, repeated cursors and throttling. Use separate fixtures for unsupported filters and empty searches.
 

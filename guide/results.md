@@ -16,12 +16,12 @@ Start with `result.Status`, then open `result.Legs`. Two searches can both retur
 `Fetched` counts accepted records. `ReportedTotal` is an optional estimate or count from the source. A missing total means unknown. Avoid adding totals across overlapping indexes.
 
 - **`complete`** — the adapter reported no more pages. Check `Notes` for source windows, filtering and dropped records.
-- **`capped`** — a limit or paging problem stopped collection. An empty page with more results promised, or a repeated cursor, can stop a search below its cap.
+- **`capped`** — read `Notes` for the stopping reason. An engine timeout, repeated cursor, empty page with more promised, or successive pages with no accepted records can stop a search below its record cap.
 - **`skipped`** — check the plan's `SkipReason`. The source was never searched.
 - **`failed`** — inspect `Error.Code` and preserve records accepted before the failure.
 - **`cancelled`** — record where the search stopped. A fresh run may see a changed index.
 
-`BudgetExhausted` indicates that the shared record budget stopped a leg. Check `CapSource` for separate per-leg limits: `request`, `provider_ceiling` or `engine_ceiling`.
+`BudgetExhausted` is true only when the run consumed its entire `TotalLimit` and a leg wanted more. With a limit of 25, receiving exactly 25 records can still mean `false` if all sources ended naturally. A runtime cap alone leaves it false. Check `CapSource` for separate per-leg limits: `request`, `provider_ceiling` or `engine_ceiling`.
 
 > **Example report:** “OpenAlex returned 60 records before reaching our limit. Crossref returned 32 and finished. Crossref searched free text without the review filter. We retained 92 source records for screening.” Avoid calling those 92 records distinct studies.
 
@@ -31,7 +31,22 @@ Use `Provider` and `ProviderID` together as the source reference. Preserve `DOI`
 
 `OpenAccess` has three possible values: `true` (reported open), `false` (reported closed), or `null` (unknown). In Go, check for `nil` before dereferencing. Verify access and reuse rights separately.
 
-For a bioRxiv preprint, `r.Metadata["biorxiv"]["published_doi"]` may point to a journal version. Check it against the preprint before linking them. `r.Metadata["biorxiv"]["license"]` carries the reported license. Missing keys yield an empty string. Search ingestion bounds metadata to four namespaces, eight fields each and 200 characters per value. Treat all source text as untrusted.
+`Type` uses the source's own vocabulary. A search for `article` can return `journal-article`. Preserve unfamiliar labels when exporting results.
+
+For a bioRxiv preprint, `r.Metadata["biorxiv"]["published_doi"]` may point to a journal version. Check it against the preprint before linking them. `r.Metadata["biorxiv"]["license"]` carries the reported license. Missing keys yield an empty string.
+
+### Record size limits
+
+Search and `Engine.Resolve` clean record text and limit retained fields. Check leg notes for truncation and consult the source before quoting an abstract or exporting a long author list.
+
+| Field | Maximum retained |
+| --- | --- |
+| Abstract | 65,536 characters |
+| Title, venue, type, URL, DOI, provider ID | 2,000 characters each |
+| Authors | 200 names, 500 characters each |
+| Metadata | 4 namespaces, 8 fields per namespace, 100 characters per key and 200 per value |
+
+Character limits count Unicode code points. The metadata limits also apply to built-in citation reads. Missing abstracts can reflect source omissions or reconstruction limits. Treat source text as untrusted. The engine screens URL schemes; validate the destination separately before following or displaying a link.
 
 ## Review duplicates
 
@@ -51,7 +66,9 @@ result := engine.RunWithProgress(ctx, plan, func(p discovery.Progress) {
 })
 ```
 
-`page` is emitted for each nonempty accepted page. `Fetched` is cumulative per source. Pages from different sources can interleave. Callbacks run synchronously, one at a time; return promptly and treat records as read-only. A page already fetched can arrive after cancellation. Use the final result for status and duplicate decisions.
+Each `page` event contains a nonempty group of accepted records. For example, with `PageSize: 10`, a source response containing 23 usable records can yield callbacks of 10, 10 and 3, with `Fetched` values of 10, 20 and 23. The engine drains the buffered response before fetching more. Never count callbacks as network requests.
+
+Events stay in order within a source and can interleave across sources. Each callback receives an independent copy. Callbacks run synchronously, one at a time per run. A blocked callback can delay other sources and cancellation. A callback panic fails its leg; inspect the final result for retained records, status and duplicate flags.
 
 ## Troubleshooting
 
@@ -60,7 +77,7 @@ result := engine.RunWithProgress(ctx, plan, func(p discovery.Progress) {
 | `auth_required` | Check credentials and access permissions. |
 | `rate_limited` | Pause, check shared quotas and respect retry guidance. |
 | `temporary`, `network` | Check service availability, connectivity and deadlines before retrying. |
-| `bad_request` | Check the query or identifier kind. |
+| `bad_request` | Check the query, identifier kind or [redirect policy](configuration.md#custom-endpoints-and-redirects). |
 | `not_found` | Verify the ID and try another suitable source. |
 | `invalid_response`, `provider_error` | Record the source, code and time. Investigate before rerunning. |
 

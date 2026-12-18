@@ -22,6 +22,7 @@ engine := discovery.NewEngine(registry,
     discovery.WithConcurrency(2),
     discovery.WithAttempts(2),
     discovery.WithGlobalCeiling(500),
+    discovery.WithMaxRuntime(2*time.Minute),
 )
 ```
 
@@ -38,7 +39,13 @@ These environment variable names are choices in the example. Supply registered t
 
 `Intervals` overrides spacing by provider key. Zero disables local pacing for that source. Reuse the registry and coordinate quotas across processes yourself. Check source terms before changing intervals or redistributing records.
 
-`HTTPClient` supplies a client copied per source. A positive `Timeout` overrides its timeout; without a supplied client the default is 20 seconds per HTTP request. Use `BaseURLs` only for trusted endpoints such as local test servers, since requests may carry credentials.
+`HTTPClient` supplies a client copied per source. A positive `Timeout` overrides its timeout; without a supplied client the default is 20 seconds per HTTP request.
+
+### Custom endpoints and redirects
+
+Set `BaseURLs` only from trusted configuration. Built-in adapters trim trailing slashes and upgrade `http` to `https` except for `localhost`, `127.0.0.1` and `::1`. Never let an agent or an end user select an endpoint that receives your credentials.
+
+For requests carrying credentials, the shared HTTP client refuses redirects to another host or port and redirects from HTTPS to HTTP. A refusal returns a non-retryable `bad_request`. Configure the final trusted HTTPS endpoint directly. Ordinary requests without credentials can still follow redirects.
 
 ## Setting limits
 
@@ -58,13 +65,28 @@ req.PageSize = 20
 | `WithGlobalCeiling` | 10,000 | Upper bound **per source**, including when `Limit` is higher |
 | `WithConcurrency` | 4 | Sources running simultaneously |
 | `WithAttempts` | 2 | Total attempts per retryable search fetch |
+| `WithMaxRuntime` | 10 minutes if the caller has no deadline | One search run; see the deadline rules below |
 
 For each leg, the smallest of its request, engine and provider ceilings wins. Built-ins declare 10,000 records each except bioRxiv (900). Page maxima are 100 for OpenAlex and Crossref, 200 for PubMed, 900 for bioRxiv, 1,000 for Semantic Scholar and 2,000 for arXiv. Semantic Scholar can return a full bulk page even for a small request.
 
 > **Need equal representation?** Concurrent sources compete for the shared allowance. Use separate runs or set per-source limits whose sum fits your budget. Duplicate candidates count toward record limits. Record limits do not cap HTTP calls or charges.
 
+### Plan for memory and network use
+
+`RunWithProgress` retains the final records in memory. For a preview, set a small `TotalLimit` even when displaying only a few records at once. For a large review, divide retrieval into documented searches and save each result before starting the next. See [record size limits](results.md#record-size-limits).
+
+The engine stops a leg after three consecutive source pages produce no accepted records. It also limits source pages to three times the effective leg cap plus three. Other [paging safeguards](results.md#reconcile-each-source) can stop it earlier. These counts exclude extra HTTP calls inside a fetch. For a hard request quota, count and enforce requests in the host transport.
+
 ## Timeouts and retries
 
-Pass a `context.WithTimeout` to bound the whole search. Keep its cancel function for a Stop button. Search fetches retry only when `ProviderError.Retryable` is true. The default delay is 250 ms times the attempt number. `WithRetryDelay` replaces that calculation. A longer `Retry-After` hint raises the delay, up to 30 seconds per wait. Cancellation interrupts the wait.
+| Configuration | Which deadline applies? | What happens on expiry? |
+| --- | --- | --- |
+| No caller deadline; `MaxRuntime` zero or negative | Default 10 minutes | Unfinished legs stop as `capped` with a runtime note |
+| Caller deadline only, even if longer than 10 minutes | Caller deadline | Unfinished legs report `cancelled` |
+| Positive `WithMaxRuntime` | Earlier of engine and caller deadlines | Engine expiry caps; caller expiry cancels |
+
+The quickstart sets a 30-second caller deadline. Adding the two-minute engine limit above still leaves that caller deadline in control. These timers apply to `Run` and `RunWithProgress`. Give `Resolve` and `CitationPage` their own contexts. Cancellation is cooperative: callbacks must return and custom providers must honor the context.
+
+Keep the cancel function from `context.WithTimeout` for a Stop button. Search fetches retry only when `ProviderError.Retryable` is true. The default delay is 250 ms times the attempt number. `WithRetryDelay` replaces that calculation. A longer `Retry-After` hint raises the delay, up to 30 seconds per wait. Cancellation interrupts the wait.
 
 **Next:** [Interpret results →](results.md)

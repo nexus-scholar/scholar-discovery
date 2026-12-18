@@ -54,7 +54,9 @@ Planning trims and lowercases language codes, types and sort, and removes duplic
 
 ### Require supported filters
 
-Set `Strict: true` on `discovery.Request` to reject plans when a participating source reports a requested year bound or range, language, access, type or non-default sort as unapplied. For example, requesting English on OpenAlex and PubMed fails strict planning because PubMed cannot apply `languages`.
+Set `Strict: true` on `discovery.Request` to reject plans when a participating source reports a requested year bound or range, language, access, type, `newest` or `most_cited` as unapplied. For example, requesting English on OpenAlex and PubMed fails strict planning because PubMed cannot apply `languages`. The returned plan explains the refusal. Use it for diagnosis only.
+
+Leaving `Sort` empty uses the source default. `discovery.SortRelevance` asks for relevance explicitly where supported. Strict planning permits either choice even when relevance is unavailable. If ranking is essential, check the [source ranking table](sources.md#compare-ranking) and translation notes.
 
 | Situation | Default planning | Strict planning |
 | --- | --- | --- |

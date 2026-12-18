@@ -60,9 +60,9 @@ func main() {
                 {Terms: []string{"weed detection", "weed mapping"}},
             },
             FromYear: &from,
-            Types: []string{"review"},
+            Types: []string{discovery.TypeReview},
         },
-        Limit: 10,
+        Limit: 10, TotalLimit: 20,
     }
     plan, err := engine.Plan(req)
     if err != nil {
@@ -80,7 +80,7 @@ func main() {
     ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
     defer cancel()
     result := engine.Run(ctx, plan)
-    fmt.Println(result.Status, "records:", len(result.Records))
+    fmt.Println(result.Status, "records:", len(result.Records), "budget exhausted:", result.BudgetExhausted)
     for _, leg := range result.Legs {
         fmt.Println(leg.Provider, leg.Status, leg.Fetched, leg.Notes, leg.Error)
     }

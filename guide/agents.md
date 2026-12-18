@@ -69,9 +69,31 @@ Validate input against the allowed sources and limits. Reject unknown JSON field
 
 For execution, retrieve the approved plan from trusted storage. Compare `plan.ComputedDigest()` with your trusted saved digest and recheck authorization. A digest fingerprints plan content; it cannot authenticate a caller or prove a search was performed. Retain the original `Strict` choice separately. Never accept arbitrary translated parameters, base URLs or credentials from model output.
 
+### Saved plans and schema versions
+
+`plan.schema_version` in a serialized result identifies the plan format. A standalone plan has `schema_version` at its root.
+
+| Version | Handling |
+| --- | --- |
+| `1` | Compare the recomputed digest with the saved approval before execution. |
+| Missing or `0` | Legacy plans can run, but their original digest used a different format. Re-plan and obtain approval again. |
+| Greater than `1` | Execution skips runnable legs without fetching. Re-plan with a compatible library. |
+
+The digest covers the schema version, purpose, normalized query, query text, legs and `total_limit`. At execution the engine rechecks provider count, caps and page sizes. It does not verify approval or repeat strict planning. Save both the approved plan and the effective `result.Plan` to explain differences.
+
 ## Return a grounded answer
 
-Read `status`, `legs`, `records`, `duplicate_count` and `budget_exhausted` from the final result. For progress JSON, the keys are `event`, `Provider`, `Records` and `Fetched`. Omitted totals mean unknown. Use `retry_after_ms` as milliseconds when present.
+Read `status`, `legs`, `records`, `duplicate_count` and `budget_exhausted` from the final result. Omitted `budget_exhausted` means false. Omitted totals mean unknown. Use `retry_after_ms` as milliseconds when present.
+
+Progress JSON uses `event`, `provider`, `records` and `fetched`. Count records per source using `fetched`; a single HTTP response can yield several events. Use the final result for duplicate flags and completion.
+
+Planning errors use `field` and `message`. For example:
+
+```json
+{"field":"strict","message":"unapplied requested dimensions: pubmed: languages"}
+```
+
+Keep unknown status strings visible and withhold success claims until you understand them. Treat unfamiliar error codes as unspecified failures. Do not infer retryability from a code alone.
 
 Example wording for a **hypothetical** partial result:
 

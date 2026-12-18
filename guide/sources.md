@@ -15,7 +15,7 @@ Start with the collection that fits your question. Add a second source when you 
 
 ## Select sources
 
-Omitting `Providers` selects the first five built-ins. To include bioRxiv, **list every source you want**. An explicit list replaces the defaults.
+Omitting `Providers` selects the first five built-ins. To include bioRxiv, **list every source you want**. An explicit list replaces the defaults. Use up to eight unique registered keys, including any custom sources.
 
 ```go
 req.Providers = []string{"pubmed", "openalex", "biorxiv"}
