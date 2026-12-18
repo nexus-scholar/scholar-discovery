@@ -2,6 +2,8 @@ package httpx
 
 import (
 	"context"
+	"errors"
+	"math"
 	"net/http"
 	"sync"
 	"time"
@@ -24,11 +26,51 @@ func NewLimiter(interval time.Duration) *Limiter {
 	return &Limiter{interval: interval, now: time.Now, wait: waitFor}
 }
 
-// Wait blocks until the caller's slot is due. A cancelled context abandons the
-// wait instead of sleeping through it.
+// errReservationHorizon fails a wait fast instead of queueing it behind an
+// unbounded backlog of reserved slots. It is surfaced unchanged by Wait and
+// by Throttled.RoundTrip.
+var errReservationHorizon = errors.New("rate limiter reservation horizon exceeded")
+
+const (
+	// maxReservationIntervals bounds a reservation queue by slot count.
+	maxReservationIntervals = 100
+	// minReservationHorizon bounds a reservation queue by wall-clock delay
+	// for providers whose interval is small.
+	minReservationHorizon = 5 * time.Minute
+)
+
+// reservationHorizon is the longest delay a new reservation may wait:
+// max(100 intervals, 5 minutes). One hundred queued slots is far deeper than
+// the engine's leg concurrency, and five minutes far beyond any provider
+// interval in use, so legitimate callers never reach it; it exists so cancel
+// churn or a rivalrous shared client cannot push the slot horizon unboundedly
+// into the future and stall every later request.
+func reservationHorizon(interval time.Duration) time.Duration {
+	horizon := minReservationHorizon
+	if interval <= 0 {
+		return horizon
+	}
+	if interval > time.Duration(math.MaxInt64)/maxReservationIntervals {
+		return time.Duration(math.MaxInt64)
+	}
+	if scaled := maxReservationIntervals * interval; scaled > horizon {
+		horizon = scaled
+	}
+	return horizon
+}
+
+// Wait blocks until the caller's slot is due. A cancelled context abandons
+// the wait instead of sleeping through it, and reclaims the tail slot when
+// nobody reserved after the caller, so cancelled waits do not push the
+// reservation horizon forward. An already-cancelled context reserves no slot
+// at all. A wait whose delay would exceed the reservation horizon fails fast
+// with errReservationHorizon and reserves nothing.
 func (l *Limiter) Wait(ctx context.Context) error {
 	if l == nil || l.interval <= 0 {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	l.mu.Lock()
 	now := l.now()
@@ -36,14 +78,32 @@ func (l *Limiter) Wait(ctx context.Context) error {
 	if slot.Before(now) {
 		slot = now
 	}
+	delay := slot.Sub(now)
+	if delay > reservationHorizon(l.interval) {
+		l.mu.Unlock()
+		return errReservationHorizon
+	}
 	l.next = slot.Add(l.interval)
 	l.mu.Unlock()
-	if delay := slot.Sub(now); delay > 0 {
-		if err := l.wait(ctx, delay); err != nil {
-			return err
-		}
+
+	var err error
+	if delay > 0 {
+		err = l.wait(ctx, delay)
 	}
-	return ctx.Err()
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		// Reclaim the tail slot if no later caller reserved after us;
+		// slots reserved by others after ours are unaffected.
+		l.mu.Lock()
+		if l.next.Equal(slot.Add(l.interval)) {
+			l.next = slot
+		}
+		l.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 func waitFor(ctx context.Context, delay time.Duration) error {

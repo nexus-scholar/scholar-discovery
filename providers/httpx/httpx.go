@@ -5,6 +5,7 @@ package httpx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -18,11 +19,92 @@ import (
 
 const maxBodyBytes = 8 << 20
 
+// errRedirectRefused marks a redirect refused by the credential policy in
+// redirectGuardClient. It carries no URL, host or credential material; Get
+// maps it to a non-retryable typed error (retrying the same credentialed
+// request would follow the same redirect and be refused again).
+var errRedirectRefused = errors.New("credentialed redirect refused")
+
+// credentialParams are the query parameters that carry credentials or contact
+// identifiers for the built-in providers (OpenAlex and PubMed api_key,
+// Crossref mailto, PubMed email). A request carrying any of them, or an
+// x-api-key header (Semantic Scholar), is credentialed for redirect purposes.
+var credentialParams = []string{"api_key", "mailto", "email"}
+
+func hasCredentials(request *http.Request) bool {
+	if request.Header.Get("x-api-key") != "" {
+		return true
+	}
+	query := request.URL.Query()
+	for _, name := range credentialParams {
+		if query.Get(name) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// redirectGuardClient shallow-copies client and composes its CheckRedirect
+// with the credential policy, leaving the caller's client untouched (so a
+// client shared via providers.budgeted composes correctly: the copy keeps
+// its Transport and any caller CheckRedirect). The caller's CheckRedirect, if
+// any, runs first and its error (including http.ErrUseLastResponse) is
+// respected verbatim. For credentialed requests the policy then refuses
+// https->http downgrades and cross-host redirects, and strips the Referer
+// header (which Go would otherwise fill with the full prior URL, query
+// included) on allowed same-host redirects. Non-credentialed requests keep
+// the default behavior, including the standard-library cap of 10 redirects
+// when the caller set no CheckRedirect of their own.
+func redirectGuardClient(client *http.Client, credentialed bool) *http.Client {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	guarded := *client
+	caller := guarded.CheckRedirect
+	guarded.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if caller != nil {
+			if err := caller(next, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 {
+			// Mirror the stdlib defaultCheckRedirect cap that a non-nil
+			// CheckRedirect would otherwise disable.
+			return errors.New("stopped after 10 redirects")
+		}
+		if !credentialed || len(via) == 0 {
+			return nil
+		}
+		if next.URL.Scheme == "http" {
+			for _, previous := range via {
+				if previous.URL.Scheme == "https" {
+					return fmt.Errorf("%w: credentialed request must not downgrade from https to http", errRedirectRefused)
+				}
+			}
+		}
+		if !strings.EqualFold(next.URL.Host, via[0].URL.Host) {
+			return fmt.Errorf("%w: credentialed request must not redirect to another host", errRedirectRefused)
+		}
+		// Same-host redirect: the x-api-key header and any query carried by
+		// the Location itself remain for the same host, but the Referer
+		// must not echo the prior URL (and its api_key/mailto/email query).
+		next.Header.Del("Referer")
+		return nil
+	}
+	return &guarded
+}
+
 // Get performs a bounded JSON GET. Extra headers carry provider credentials
 // that must not appear in the URL; they are applied after the defaults. On an
 // error status the returned typed error carries any Retry-After hint from the
 // response headers as a parsed duration only — never the raw header value,
 // the URL or the response body.
+//
+// Redirects for credentialed requests (an x-api-key header, or an
+// api_key/mailto/email query parameter) are guarded per request: https->http
+// downgrades and cross-host redirects are refused with a non-retryable
+// bad-request error, and the Referer is stripped on same-host redirects. The
+// caller's client is copied, never mutated, and any caller CheckRedirect is
+// composed first (see redirectGuardClient).
 func Get(ctx context.Context, client *http.Client, provider, rawURL string, headers http.Header) ([]byte, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -35,8 +117,11 @@ func Get(ctx context.Context, client *http.Client, provider, rawURL string, head
 			request.Header.Set(name, value)
 		}
 	}
-	response, err := client.Do(request)
+	response, err := redirectGuardClient(client, hasCredentials(request)).Do(request)
 	if err != nil {
+		if errors.Is(err, errRedirectRefused) {
+			return nil, &discovery.ProviderError{Provider: provider, Code: discovery.CodeBadRequest, Message: "the provider attempted a redirect that was refused to protect request credentials"}
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -136,6 +137,272 @@ func TestResponseErrorKeepsExistingShape(t *testing.T) {
 	}
 	if got := ResponseError("test", http.StatusInternalServerError); got.Code != discovery.CodeTemporary || !got.Retryable {
 		t.Fatalf("ResponseError(500) = %+v, want temporary retryable", got)
+	}
+}
+
+// redirectTarget is an httptest server that records whether it was reached
+// at all: for refused redirects the assertion is that it received nothing.
+type redirector struct {
+	target string
+	hits   atomic.Int64
+}
+
+func (r *redirector) handler(w http.ResponseWriter, req *http.Request) {
+	r.hits.Add(1)
+	http.Redirect(w, req, r.target, http.StatusFound)
+}
+
+func TestGetRefusesCrossHostRedirectForCredentialedRequests(t *testing.T) {
+	cases := []struct {
+		name    string
+		suffix  string
+		headers http.Header
+	}{
+		{"api_key query", "?api_key=secret-key", nil},
+		{"email query", "?email=lab@example.org", nil},
+		{"x-api-key header", "", http.Header{"x-api-key": []string{"secret-key"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var targetHits atomic.Int64
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				targetHits.Add(1)
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			defer target.Close()
+			first := &redirector{target: target.URL + "/final"}
+			server := httptest.NewServer(http.HandlerFunc(first.handler))
+			defer server.Close()
+
+			client := &http.Client{}
+			_, err := Get(context.Background(), client, "test", server.URL+tc.suffix, tc.headers)
+			var failure *discovery.ProviderError
+			if !errors.As(err, &failure) {
+				t.Fatalf("err = %v, want *discovery.ProviderError", err)
+			}
+			if failure.Code != discovery.CodeBadRequest || failure.Retryable {
+				t.Fatalf("failure = %+v, want non-retryable bad_request", failure)
+			}
+			if strings.Contains(failure.Message, "secret") || strings.Contains(failure.Message, "example.org") {
+				t.Fatalf("error leaks credential material: %q", failure.Message)
+			}
+			if got := targetHits.Load(); got != 0 {
+				t.Fatalf("second host received %d requests, want 0 (no key material may reach it)", got)
+			}
+			if client.CheckRedirect != nil {
+				t.Fatal("Get mutated the caller's client CheckRedirect")
+			}
+		})
+	}
+}
+
+func TestGetAllowsSameHostRedirectForCredentialedRequests(t *testing.T) {
+	var mu sync.Mutex
+	var sawReferer, sawAPIKey, sawHeader string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/start", func(w http.ResponseWriter, req *http.Request) {
+		http.Redirect(w, req, "/final?api_key=secret-key", http.StatusFound)
+	})
+	mux.HandleFunc("/final", func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		sawReferer = req.Header.Get("Referer")
+		sawAPIKey = req.URL.Query().Get("api_key")
+		sawHeader = req.Header.Get("x-api-key")
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{}`))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	body, err := Get(context.Background(), server.Client(), "test",
+		server.URL+"/start?api_key=secret-key",
+		http.Header{"x-api-key": []string{"header-key"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != `{}` {
+		t.Fatalf("body = %s, want {}", body)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if sawAPIKey != "secret-key" {
+		t.Fatalf("same-host final handler api_key = %q, want preserved %q", sawAPIKey, "secret-key")
+	}
+	if sawHeader != "header-key" {
+		t.Fatalf("same-host final handler x-api-key = %q, want preserved %q", sawHeader, "header-key")
+	}
+	// Verified empirically on go1.27: Go fills Referer before calling
+	// CheckRedirect, so deleting it there keeps it off the wire.
+	if sawReferer != "" {
+		t.Fatalf("same-host final handler Referer = %q, want stripped (prior URL carries api_key)", sawReferer)
+	}
+}
+
+func TestGetRefusesHTTPSDowngradeForCredentialedRequests(t *testing.T) {
+	t.Run("https server redirecting to http", func(t *testing.T) {
+		var targetHits atomic.Int64
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			targetHits.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer target.Close()
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			http.Redirect(w, req, target.URL+"/final", http.StatusFound)
+		}))
+		defer server.Close()
+
+		_, err := Get(context.Background(), server.Client(), "test", server.URL+"?api_key=secret-key", nil)
+		var failure *discovery.ProviderError
+		if !errors.As(err, &failure) || failure.Code != discovery.CodeBadRequest || failure.Retryable {
+			t.Fatalf("err = %v, want non-retryable bad_request ProviderError", err)
+		}
+		if got := targetHits.Load(); got != 0 {
+			t.Fatalf("http target received %d requests, want 0", got)
+		}
+	})
+
+	// Same-host downgrade cannot be staged with two httptest servers (the
+	// port differs, so it is also cross-host); exercise the policy directly.
+	t.Run("same host downgrade refused by policy", func(t *testing.T) {
+		guarded := redirectGuardClient(&http.Client{}, true)
+		previous, err := http.NewRequest(http.MethodGet, "https://example.org/start?api_key=secret-key", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next, err := http.NewRequest(http.MethodGet, "http://example.org/final", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := guarded.CheckRedirect(next, []*http.Request{previous}); !errors.Is(err, errRedirectRefused) {
+			t.Fatalf("CheckRedirect err = %v, want errRedirectRefused", err)
+		}
+		// https -> https on the same host is allowed, with Referer stripped.
+		secure, err := http.NewRequest(http.MethodGet, "https://example.org/final", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		secure.Header.Set("Referer", previous.URL.String())
+		if err := guarded.CheckRedirect(secure, []*http.Request{previous}); err != nil {
+			t.Fatalf("same-host https CheckRedirect err = %v, want nil", err)
+		}
+		if got := secure.Header.Get("Referer"); got != "" {
+			t.Fatalf("Referer after policy = %q, want stripped", got)
+		}
+	})
+}
+
+func TestGetAllowsCrossHostRedirectWithoutCredentials(t *testing.T) {
+	var targetHits atomic.Int64
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer target.Close()
+	first := &redirector{target: target.URL + "/final"}
+	server := httptest.NewServer(http.HandlerFunc(first.handler))
+	defer server.Close()
+
+	body, err := Get(context.Background(), &http.Client{}, "test", server.URL+"?q=terms", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != `{"ok":true}` {
+		t.Fatalf("body = %s", body)
+	}
+	if got := targetHits.Load(); got != 1 {
+		t.Fatalf("target hits = %d, want 1 (non-credentialed cross-host compat)", got)
+	}
+}
+
+func TestGetHonoursCallerCheckRedirect(t *testing.T) {
+	t.Run("ErrUseLastResponse surfaces the redirect response", func(t *testing.T) {
+		var finalHits atomic.Int64
+		mux := http.NewServeMux()
+		mux.HandleFunc("/start", func(w http.ResponseWriter, req *http.Request) {
+			http.Redirect(w, req, "/final", http.StatusFound)
+		})
+		mux.HandleFunc("/final", func(w http.ResponseWriter, _ *http.Request) {
+			finalHits.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+		})
+		server := httptest.NewServer(mux)
+		defer server.Close()
+
+		client := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}}
+		_, err := Get(context.Background(), client, "test", server.URL+"/start", nil)
+		var failure *discovery.ProviderError
+		if !errors.As(err, &failure) || failure.Status != http.StatusFound {
+			t.Fatalf("err = %v, want ProviderError with status 302", err)
+		}
+		if got := finalHits.Load(); got != 0 {
+			t.Fatalf("final handler hits = %d, want 0", got)
+		}
+	})
+
+	t.Run("caller refusal is respected", func(t *testing.T) {
+		var calls atomic.Int32
+		first := &redirector{target: "/final"}
+		server := httptest.NewServer(http.HandlerFunc(first.handler))
+		defer server.Close()
+		client := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			calls.Add(1)
+			return errors.New("caller says no")
+		}}
+		if _, err := Get(context.Background(), client, "test", server.URL+"/start", nil); err == nil {
+			t.Fatal("err = nil, want caller refusal to surface as an error")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("caller CheckRedirect calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("credential policy still applies after caller allows", func(t *testing.T) {
+		var targetHits atomic.Int64
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			targetHits.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer target.Close()
+		first := &redirector{target: target.URL + "/final"}
+		server := httptest.NewServer(http.HandlerFunc(first.handler))
+		defer server.Close()
+
+		var calls atomic.Int32
+		client := &http.Client{CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			calls.Add(1)
+			return nil
+		}}
+		_, err := Get(context.Background(), client, "test", server.URL+"?api_key=secret-key", nil)
+		var failure *discovery.ProviderError
+		if !errors.As(err, &failure) || failure.Code != discovery.CodeBadRequest {
+			t.Fatalf("err = %v, want non-retryable bad_request refusal", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("caller CheckRedirect calls = %d, want 1 (called first)", got)
+		}
+		if got := targetHits.Load(); got != 0 {
+			t.Fatalf("second host received %d requests, want 0", got)
+		}
+	})
+}
+
+func TestGetStillCapsRedirectLoopWithoutCallerPolicy(t *testing.T) {
+	var hits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		hits.Add(1)
+		http.Redirect(w, req, "/loop", http.StatusFound)
+	}))
+	defer server.Close()
+
+	// A composed CheckRedirect must not silently drop the stdlib default
+	// cap of 10 redirects (which a non-nil CheckRedirect disables).
+	if _, err := Get(context.Background(), &http.Client{}, "test", server.URL+"/loop", nil); err == nil {
+		t.Fatal("err = nil, want redirect loop to be capped")
+	}
+	if got := hits.Load(); got > 11 {
+		t.Fatalf("server hits = %d, want at most 11 (initial + 10 redirects)", got)
 	}
 }
 
