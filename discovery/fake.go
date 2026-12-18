@@ -8,6 +8,16 @@ import (
 // Fake is a deterministic in-memory provider. It performs no network access and
 // exists so the engine, workspace persistence and HTTP surface can be tested
 // and exercised offline.
+//
+// Configure every field before registering the Fake or starting a run, and
+// do not mutate fields while a run is in flight: Fetch, CitationPage and
+// Resolve read the fields without synchronization, so mid-run mutation is a
+// data race the caller must prevent. Sharing one Fake across concurrent
+// runs is safe only while its fields stay unchanged. Gate, when set, is
+// received on before each Fetch/CitationPage returns: closing Gate
+// broadcasts to every current and future waiter (a closed channel is always
+// ready, so gated calls stay released permanently), while sending a single
+// value releases only one waiter.
 type Fake struct {
 	Key          string
 	Label        string

@@ -80,6 +80,21 @@ type Result struct {
 	FinishedAt      string `json:"finished_at"`
 }
 
+// Engine executes plans against a Registry. Configure its fields at
+// construction (see NewEngine options) or before first use, and do not
+// mutate them while Plan or Run calls are in flight: concurrent calls read
+// the fields without synchronization, so mutating them mid-run is a data
+// race the caller must prevent, for example by configuring the Engine once
+// and sharing it unchanged thereafter.
+//
+// With its fields left unchanged, concurrent Plan and Run calls on the same
+// Engine are safe with respect to Engine state, because all per-run state
+// (the run budget and progress serialization) is local to a call. Provider
+// implementations and host functions reached through the engine — provider
+// Describe/Translate/Fetch methods, any credential lookups behind them, and
+// RetryDelay — may be called concurrently from multiple legs and runs and
+// must themselves be safe for concurrent use. The Registry synchronizes its
+// own registration map, but not provider internals.
 type Engine struct {
 	Registry      *Registry
 	GlobalCeiling int
@@ -132,6 +147,12 @@ func (e *Engine) Providers() []Descriptor {
 }
 
 // Plan validates and translates a request without touching the network.
+//
+// Plan captures each provider's descriptor, caps and TranslatedQuery at
+// planning time, and Run replays the stored translation verbatim. The
+// provider set must therefore be stable between Plan and Run: replacing or
+// re-registering a provider key in between would feed the older translation
+// to the newer provider's Fetch. Re-plan after changing the registry.
 func (e *Engine) Plan(request Request) (Plan, error) {
 	plan := Plan{Purpose: request.Purpose, Warnings: []string{}}
 	if request.Purpose != "" && !ValidPurpose(request.Purpose) {
@@ -333,7 +354,11 @@ func (e *Engine) Resolve(ctx context.Context, providerKey string, id Identifier)
 
 // Run executes a plan with one bounded, cancellable leg per provider. Provider
 // failures stay on their leg; a run never discards a successful leg's records
-// or claims coverage the provider did not report.
+// or claims coverage the provider did not report. As with Plan, the provider
+// set must be stable between planning and running (see Plan): Run feeds the
+// stored translation to whatever provider is currently registered under the
+// leg's key. See RunWithProgress for run-entry revalidation of handcrafted
+// plans, panic containment, and cancellation precedence.
 func (e *Engine) Run(ctx context.Context, plan Plan) Result {
 	return e.RunWithProgress(ctx, plan, nil)
 }
@@ -350,7 +375,10 @@ const ProgressPage = "page"
 // so far in the run. Records holds only the page just accepted, in page
 // order; it has not been duplicate-annotated yet, so Duplicate is false at
 // callback time. annotateDuplicates runs only when the run completes, so
-// the final Result.Records is authoritative for duplicate flags. Callbacks
+// the final Result.Records is authoritative for duplicate flags. The
+// Records in a Progress event are deep copies (metadata maps, author slices
+// and record pointers are cloned at report time), so a callback may freely
+// mutate or retain them without affecting the final Result. Callbacks
 // are serialized and run synchronously; they should return promptly. See
 // RunWithProgress for ordering and cancellation semantics. The Event field
 // is tagged json:"event" while the older fields keep their untagged
@@ -381,24 +409,66 @@ type Progress struct {
 // Callbacks are serialized with a mutex and invoked synchronously on the
 // reporting leg, so a callback blocks its leg (backpressure for that
 // provider, and for other legs waiting to report) until it returns: keep
-// callbacks prompt. Events for one provider preserve page order; across
+// callbacks prompt. Waiting for the progress mutex is not ctx-interruptible
+// either: a leg whose callback is stuck behind another leg's callback
+// proceeds only when that callback returns, even if ctx has been cancelled.
+// Events for one provider preserve page order; across
 // providers, interleaving follows completion order under the engine's
 // concurrency bound and is not otherwise ordered. Streamed records have
 // Duplicate=false at callback time because annotateDuplicates runs only at
 // completion; trust the final Result.Records for duplicates.
 //
+// Run-entry revalidation: a handcrafted or persisted Plan is defensively
+// revalidated before any leg launches, regardless of its stored digest, and
+// Result.Plan carries the effective (revalidated) plan — the caller's plan
+// value is not mutated. TotalLimit is clamped to [0, 1000000] (negative
+// becomes 0, meaning no run cap). Legs beyond MaxProviders are marked
+// skipped without launching, so a handcrafted plan cannot spawn unbounded
+// goroutines. A non-skipped leg whose Cap is not positive stops capped
+// without fetching. A Cap above the legitimate maximum — the smaller of the
+// provider's MaxRecords (when positive), the engine ceiling and 1000000 —
+// is clamped down to that maximum. A PageSize at or below zero becomes
+// DefaultPageSize, and any PageSize is clamped to the provider's
+// MaxPageSize (or MaxPageSize when the provider reports none). Plans
+// produced by Plan already satisfy every bound, so their behavior is
+// unchanged. A provider whose Describe panics during this revalidation
+// fails its leg (LegFailed) without fetching.
+//
+// A leg waiting for a free concurrency slot selects on ctx.Done: if ctx
+// ends first, the leg is LegCancelled without calling Fetch. A panic in
+// Fetch, in RetryDelay, or in the progress callback is contained to its
+// leg: the leg becomes LegFailed with a sanitized error (the panic value
+// itself is never copied into the result, so it cannot leak credentials or
+// stack dumps), any outstanding run-budget reservation for that leg is
+// released, and other legs' records are preserved.
+//
 // Cancelling ctx stops a leg at its next page boundary or fetch error (an
 // in-flight callback is not interrupted, and a page already fetched may
 // still be reported); no further pages are fetched for that leg and the
-// returned Result and its legs carry the cancelled status. A nil callback
-// behaves exactly like Run.
+// returned Result and its legs carry the cancelled status. Cancellation
+// precedence: after a serve's records are accepted (and reported), the leg
+// rechecks ctx before any terminal classification — complete, empty page,
+// repeated or seen cursor, no-progress, page bound, or cap. If ctx is
+// already done at that point the leg is LegCancelled (records retained,
+// Error set) even when the same serve would otherwise have completed or
+// capped the leg, and the run status agrees (RunCancelled). The same
+// precedence holds at the top of the loop, where the ctx check precedes
+// budget reservation, so cancellation also wins over a budget-exhaustion
+// stop when both would fire. A nil callback behaves exactly like Run.
 func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(Progress)) Result {
+	plan, validationPanics := e.revalidatePlanForRun(plan)
 	result := Result{Plan: plan, Legs: make([]LegResult, len(plan.Legs)), Records: []Record{}, StartedAt: timestamp()}
 	var progressMu sync.Mutex
 	report := func(progress Progress) {
 		if callback == nil {
 			return
 		}
+		// Clone before taking the lock: the reporting leg owns the slice
+		// until the callback runs, and keeping the copy outside the lock
+		// shortens the serialized section. The callback then receives
+		// records whose maps, slices and pointers share nothing with the
+		// records retained for the final Result.
+		progress.Records = cloneProgressRecords(progress.Records)
 		progressMu.Lock()
 		defer progressMu.Unlock()
 		callback(progress)
@@ -411,6 +481,15 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 		if leg.Skipped {
 			result.Legs[index].Status = LegSkipped
 			result.Legs[index].Notes = append(result.Legs[index].Notes, leg.SkipReason)
+		} else if recovered, panicked := validationPanics[index]; panicked {
+			now := timestamp()
+			result.Legs[index].Status = LegFailed
+			result.Legs[index].Error = panicProviderError(leg.Provider, recovered)
+			result.Legs[index].StartedAt = now
+			result.Legs[index].FinishedAt = now
+		} else if leg.Cap <= 0 {
+			result.Legs[index].Status = LegCapped
+			result.Legs[index].Notes = appendNote(result.Legs[index].Notes, "leg cap is not positive at run entry; leg stopped capped without fetching")
 		}
 	}
 	concurrency := e.Concurrency
@@ -424,10 +503,13 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 	}
 	var group sync.WaitGroup
 	for index, leg := range plan.Legs {
-		if leg.Skipped {
+		if leg.Skipped || leg.Cap <= 0 {
 			continue
 		}
-		provider, ok := e.Registry.Provider(leg.Provider)
+		if _, panicked := validationPanics[index]; panicked {
+			continue
+		}
+		provider, ok := e.lookupProvider(leg.Provider)
 		if !ok {
 			result.Legs[index].Status = LegSkipped
 			result.Legs[index].Notes = append(result.Legs[index].Notes, "provider is no longer registered")
@@ -436,7 +518,22 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 		group.Add(1)
 		go func(index int, leg PlannedLeg, provider Provider) {
 			defer group.Done()
-			slots <- struct{}{}
+			// Contain any panic escaping runLeg (which recovers its own
+			// leg panics and returns a LegFailed result): the slot has
+			// not been acquired yet on some of these paths, and on paths
+			// where it has, the deferred slot release below is
+			// registered before runLeg runs and still executes.
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					result.Legs[index] = panickedLegResult(leg, recovered)
+				}
+			}()
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				result.Legs[index] = cancelledLegResult(leg, ctx.Err())
+				return
+			}
 			defer func() { <-slots }()
 			result.Legs[index] = e.runLeg(ctx, provider, leg, report, budget)
 		}(index, leg, provider)
@@ -452,6 +549,159 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 	result.Status, result.Error = runStatus(ctx, result.Legs)
 	result.FinishedAt = timestamp()
 	return result
+}
+
+// revalidatePlanForRun defensively clamps a handcrafted or persisted plan
+// at run entry, regardless of its stored digest (see RunWithProgress for the
+// rules). The caller's plan is not mutated: the returned plan carries a
+// copied Legs slice. The second result maps a leg index to the value its
+// provider's Describe panicked with during revalidation, so the caller can
+// fail that leg without launching it. Plans produced by Plan already
+// satisfy every bound and pass through with identical values.
+func (e *Engine) revalidatePlanForRun(plan Plan) (Plan, map[int]any) {
+	effective := plan
+	effective.Legs = append([]PlannedLeg(nil), plan.Legs...)
+	if effective.TotalLimit < 0 {
+		effective.TotalLimit = 0
+	} else if effective.TotalLimit > 1_000_000 {
+		effective.TotalLimit = 1_000_000
+	}
+	panics := map[int]any{}
+	engineCeiling := GlobalCeiling
+	if e != nil {
+		engineCeiling = e.ceiling()
+	}
+	for index := range effective.Legs {
+		leg := &effective.Legs[index]
+		if leg.Skipped {
+			continue
+		}
+		if index >= MaxProviders {
+			leg.Skipped = true
+			leg.SkipReason = "leg dropped at run entry: plan exceeds the maximum number of providers"
+			continue
+		}
+		legitMax := engineCeiling
+		if legitMax > 1_000_000 {
+			legitMax = 1_000_000
+		}
+		legitSource := "engine_ceiling"
+		maxPageSize := MaxPageSize
+		if provider, ok := e.lookupProvider(leg.Provider); ok {
+			descriptor, recovered := describeRecovered(provider)
+			if recovered != nil {
+				panics[index] = recovered
+				continue
+			}
+			if max := descriptor.Capabilities.MaxPageSize; max > 0 {
+				maxPageSize = max
+			}
+			if max := descriptor.Capabilities.MaxRecords; max > 0 && max < legitMax {
+				legitMax, legitSource = max, "provider_ceiling"
+			}
+		}
+		if leg.Cap <= 0 {
+			leg.Cap = 0
+		} else if leg.Cap > legitMax {
+			leg.Cap, leg.CapSource = legitMax, legitSource
+		}
+		if leg.PageSize <= 0 {
+			leg.PageSize = DefaultPageSize
+		}
+		if leg.PageSize > maxPageSize {
+			leg.PageSize = maxPageSize
+		}
+	}
+	return effective, panics
+}
+
+func (e *Engine) lookupProvider(key string) (Provider, bool) {
+	if e == nil || e.Registry == nil {
+		return nil, false
+	}
+	return e.Registry.Provider(key)
+}
+
+// describeRecovered calls Describe and reports a panic instead of letting it
+// escape a run-entry validation loop that iterates legs sequentially.
+func describeRecovered(provider Provider) (descriptor Descriptor, recovered any) {
+	defer func() { recovered = recover() }()
+	descriptor = provider.Describe()
+	return descriptor, nil
+}
+
+// panicProviderError converts a recovered panic into a leg error. The panic
+// value is deliberately not copied into the message: it may carry
+// credentials or other sensitive text, and a raw panic dump (let alone a
+// stack trace) must never reach results or storage. Only its type is kept,
+// bounded by cleanMessage like every other provider message.
+func panicProviderError(provider string, recovered any) *ProviderError {
+	return &ProviderError{
+		Provider: provider,
+		Code:     CodeProvider,
+		Message:  cleanMessage(fmt.Sprintf("provider leg panicked (%T)", recovered)),
+	}
+}
+
+func panickedLegResult(leg PlannedLeg, recovered any) LegResult {
+	now := timestamp()
+	return LegResult{
+		Provider: leg.Provider, Status: LegFailed, Cap: leg.Cap, CapSource: leg.CapSource, PageSize: leg.PageSize,
+		Translated: leg.Translated, Notes: append([]string(nil), leg.Translated.Notes...),
+		Error: panicProviderError(leg.Provider, recovered), StartedAt: now, FinishedAt: now,
+	}
+}
+
+func cancelledLegResult(leg PlannedLeg, cause error) LegResult {
+	now := timestamp()
+	return LegResult{
+		Provider: leg.Provider, Status: LegCancelled, Cap: leg.Cap, CapSource: leg.CapSource, PageSize: leg.PageSize,
+		Translated: leg.Translated, Notes: append([]string(nil), leg.Translated.Notes...),
+		Error: AsProviderError(leg.Provider, cause), StartedAt: now, FinishedAt: now,
+	}
+}
+
+// cloneProgressRecords deep-copies records for a progress event: metadata
+// maps (outer and inner), author slices and the Year/OpenAccess pointers are
+// cloned so callback mutation cannot reach the records retained for the
+// final Result. Nil fields stay nil.
+func cloneProgressRecords(records []Record) []Record {
+	if records == nil {
+		return nil
+	}
+	cloned := make([]Record, len(records))
+	for index := range records {
+		cloned[index] = records[index]
+		if records[index].Year != nil {
+			year := *records[index].Year
+			cloned[index].Year = &year
+		}
+		if records[index].OpenAccess != nil {
+			openAccess := *records[index].OpenAccess
+			cloned[index].OpenAccess = &openAccess
+		}
+		if records[index].Authors != nil {
+			authors := make([]string, len(records[index].Authors))
+			copy(authors, records[index].Authors)
+			cloned[index].Authors = authors
+		}
+		if records[index].Metadata != nil {
+			metadata := make(map[string]map[string]string, len(records[index].Metadata))
+			for provider, fields := range records[index].Metadata {
+				if fields == nil {
+					metadata[provider] = nil
+					continue
+				}
+				inner := make(map[string]string, len(fields))
+				for key, value := range fields {
+					inner[key] = value
+				}
+				metadata[provider] = inner
+			}
+			cloned[index].Metadata = metadata
+		}
+	}
+	return cloned
 }
 
 // runBudget is the shared per-run record budget. remaining counts slots not
@@ -502,8 +752,8 @@ func (b *runBudget) isExhausted() bool {
 	return b.exhausted
 }
 
-func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, report func(Progress), budget *runBudget) LegResult {
-	result := LegResult{
+func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, report func(Progress), budget *runBudget) (result LegResult) {
+	result = LegResult{
 		Provider: leg.Provider, Cap: leg.Cap, CapSource: leg.CapSource, PageSize: leg.PageSize,
 		Translated: leg.Translated, Notes: append([]string(nil), leg.Translated.Notes...),
 		StartedAt: timestamp(),
@@ -539,6 +789,33 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 	// across all of its serves; no-progress paging (#26) is judged per
 	// fetched batch, once pending drains, not per serve.
 	batchAccepted := 0
+	// outstandingReserve is the current serve's run-budget reservation.
+	// Normal paths clear it at the inline release points below; this
+	// deferred recover releases whatever remains when a panic (in Fetch,
+	// in RetryDelay, or in the progress callback) unwinds the leg, and
+	// converts the panic to LegFailed on this leg with records accepted
+	// so far preserved. Clearing at the release points is what prevents
+	// a double release after a normal release has already happened.
+	outstandingReserve := 0
+	serveStart := 0
+	defer func() {
+		if budget != nil && outstandingReserve > 0 {
+			// Release only the unused part of the reservation: records
+			// this serve already accepted (retained on the failed leg)
+			// stay charged against the run budget.
+			if unused := outstandingReserve - (len(result.records) - serveStart); unused > 0 {
+				budget.release(unused)
+			}
+			outstandingReserve = 0
+		}
+		if recovered := recover(); recovered != nil {
+			result.Status = LegFailed
+			result.Error = panicProviderError(leg.Provider, recovered)
+			result.Fetched = fetched
+			result.ReportedTotal = total
+			result.FinishedAt = timestamp()
+		}
+	}()
 	for {
 		if ctx.Err() != nil {
 			result.Status = LegCancelled
@@ -556,6 +833,8 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 				want = legRemaining
 			}
 			reserve = budget.reserve(want)
+			outstandingReserve = reserve
+			serveStart = len(result.records)
 			if reserve == 0 && want > 0 {
 				result.Notes = appendNote(result.Notes, "run record budget exhausted; leg stopped")
 				result.Status = LegCapped
@@ -570,6 +849,7 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			if err != nil {
 				if budget != nil {
 					budget.release(reserve)
+					outstandingReserve = 0
 				}
 				failure := AsProviderError(leg.Provider, err)
 				result.Error = failure
@@ -622,11 +902,25 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 		pending = pending[consumed:]
 		if budget != nil {
 			budget.release(reserve - (len(result.records) - start))
+			outstandingReserve = 0
 		}
 		if len(result.records) > start {
 			report(Progress{Event: ProgressPage, Provider: leg.Provider, Records: append([]Record(nil), result.records[start:]...), Fetched: fetched})
 		}
 		batchAccepted += len(result.records) - start
+		// Cancellation precedence: recheck ctx after acceptance (and after
+		// reporting above), before every terminal classification below
+		// (pending-at-cap, complete, empty page, repeated/seen cursor,
+		// no-progress, cap, page bound). If ctx is already done, the leg
+		// is cancelled with its records retained, even when this serve
+		// would otherwise have completed or capped it; the loop-top ctx
+		// check likewise precedes budget reservation, so cancellation
+		// wins over a budget-exhaustion stop when both would fire.
+		if ctx.Err() != nil {
+			result.Status = LegCancelled
+			result.Error = AsProviderError(leg.Provider, ctx.Err())
+			break
+		}
 		if len(pending) > 0 {
 			// Records from this batch remain buffered; serve them next
 			// without advancing the cursor or fetching again. Reaching the
