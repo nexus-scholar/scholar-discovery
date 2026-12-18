@@ -103,6 +103,23 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 	if query.ToYear != nil {
 		translated.Applied = append(translated.Applied, "to_year")
 	}
+	if tokens := normalizedTokens(query.Types); len(tokens) > 0 {
+		mapped, unmapped := mapTypes(tokens)
+		if len(unmapped) == 0 {
+			params = append(params, discovery.Param{Name: "publicationTypes", Value: strings.Join(mapped, ",")})
+			translated.Applied = append(translated.Applied, "types")
+		} else {
+			translated.Unapplied = append(translated.Unapplied, "types")
+			translated.Notes = append(translated.Notes, fmt.Sprintf("Semantic Scholar has no publication type for %s; no publicationTypes filter was sent", strings.Join(unmapped, ", ")))
+		}
+	}
+	if value, unapplied, note := semanticScholarSort(query.Sort); value != "" {
+		params = append(params, discovery.Param{Name: "sort", Value: value})
+		translated.Applied = append(translated.Applied, "sort")
+	} else if unapplied {
+		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Notes = append(translated.Notes, note)
+	}
 	if query.OpenAccess {
 		params = append(params, discovery.Param{Name: "openAccessPdf"})
 		translated.Applied = append(translated.Applied, "open_access")
@@ -365,6 +382,64 @@ func (p *Provider) key() string {
 		return ""
 	}
 	return strings.TrimSpace(p.config.APIKey())
+}
+
+// semanticScholarTypes maps closed-vocabulary tokens onto the bulk
+// endpoint's publicationTypes values. dissertation and preprint have no
+// corresponding value, and tokens outside the closed vocabulary have no
+// mapping either; any unmapped token makes the whole dimension
+// unapplied, so no partial filter is sent.
+var semanticScholarTypes = map[string]string{
+	"article": "JournalArticle", "book": "Book", "dataset": "Dataset",
+	"review": "Review",
+}
+
+// mapTypes returns the publicationTypes values for the requested tokens
+// in request order, plus every token with no mapping.
+func mapTypes(tokens []string) (mapped, unmapped []string) {
+	for _, token := range tokens {
+		if value, ok := semanticScholarTypes[token]; ok {
+			mapped = append(mapped, value)
+		} else {
+			unmapped = append(unmapped, token)
+		}
+	}
+	return mapped, unmapped
+}
+
+// semanticScholarSort resolves a sort preset to a bulk-endpoint sort
+// value ("<field>:<order>"). The bulk endpoint sorts only by paperId,
+// publicationDate and citationCount (default paperId ascending), so
+// relevance has no equivalent and is unapplied rather than silently
+// satisfied by the paperId default. An empty preset reports neither
+// applied nor unapplied.
+func semanticScholarSort(preset string) (value string, unapplied bool, note string) {
+	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "":
+		return "", false, ""
+	case "newest":
+		return "publicationDate:desc", false, ""
+	case "most_cited":
+		return "citationCount:desc", false, ""
+	case "relevance":
+		return "", true, "Semantic Scholar bulk search has no relevance ordering (its default sort is paperId ascending); no sort was sent"
+	default:
+		return "", true, fmt.Sprintf("Semantic Scholar has no sort for preset %q; no sort was sent", strings.TrimSpace(preset))
+	}
+}
+
+// normalizedTokens lowercases and deduplicates tokens without reordering.
+func normalizedTokens(tokens []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, token := range tokens {
+		token = strings.ToLower(strings.TrimSpace(token))
+		if token != "" && !seen[token] {
+			seen[token] = true
+			out = append(out, token)
+		}
+	}
+	return out
 }
 
 func invalidResponse(message string) error {
