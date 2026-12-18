@@ -339,7 +339,7 @@ func (e *Engine) Run(ctx context.Context, plan Plan) Result {
 }
 
 // ProgressPage identifies a Progress event carrying the records accepted
-// from one provider page. It is the only event the engine emits today;
+// in one acceptance serve. It is the only event the engine emits today;
 // run and leg lifecycle outcomes are reported in the final Result, not as
 // Progress events.
 const ProgressPage = "page"
@@ -366,11 +366,17 @@ type Progress struct {
 
 // RunWithProgress executes a plan and reports accepted records as pages arrive.
 //
-// Each page that yields at least one accepted record is reported once, as
-// Progress{Event: ProgressPage, Provider: <leg>, Records: <that page>,
-// Fetched: <cumulative accepted for that provider>}. No other events are
-// emitted: there are no started, finished or cancelled events, so the
-// returned Result is the source for lifecycle status.
+// Each acceptance serve that yields at least one accepted record is reported
+// once, as Progress{Event: ProgressPage, Provider: <leg>, Records: <records
+// accepted in that serve>, Fetched: <cumulative accepted for that provider>}.
+// A serve accepts at most the requested page size (or the remaining leg cap
+// or run-budget reservation, when smaller). If a provider returns more
+// records than requested in one batch, the excess is buffered raw within
+// the leg and drained by later serves without refetching, so one provider
+// batch yields several page events; the cursor advances only once the
+// buffer is empty. No other events are emitted: there are no started,
+// finished or cancelled events, so the returned Result is the source for
+// lifecycle status.
 //
 // Callbacks are serialized with a mutex and invoked synchronously on the
 // reporting leg, so a callback blocks its leg (backpressure for that
@@ -451,8 +457,11 @@ func (e *Engine) RunWithProgress(ctx context.Context, plan Plan, callback func(P
 // runBudget is the shared per-run record budget. remaining counts slots not
 // yet reserved or committed to an accepted record, so the sum of accepted
 // records across legs can never exceed the run cap: a leg reserves slots
-// before fetching a page and releases the unused part after counting how
-// many records it appended from that page.
+// before each acceptance serve (whether the records come from a fresh fetch
+// or from the leg's oversized-page buffer) and releases the unused part
+// after counting how many records it appended in that serve. Buffered
+// records hold no reservation while waiting, so each accepted record is
+// covered by exactly one granted reservation and TotalLimit stays exact.
 type runBudget struct {
 	mu        sync.Mutex
 	remaining int
@@ -502,7 +511,34 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 	cursor := Cursor{}
 	fetched := 0
 	seenIDs := map[string]bool{}
+	// Request cursors issued in this leg, starting with the initial one:
+	// every Next accepted for the following request is added below, so a
+	// later Next matching any of them is a paging cycle (A->B->A), not
+	// just an immediate repeat.
+	seenCursors := map[Cursor]bool{cursor: true}
+	zeroAcceptedPages := 0
+	pages := 0
 	var total *int
+	// pending buffers the raw records of one fetched batch that no serve has
+	// accepted yet, and batch/batchLen describe that batch. Some providers
+	// (Semantic Scholar bulk search) return a whole chunk regardless of the
+	// requested page size, so a batch may hold far more records than one
+	// serve may accept. Serving from pending without refetching — and
+	// advancing cursor only once pending is empty — keeps those records
+	// reachable instead of discarding them past the advanced cursor.
+	// Acceptance rules (identifier fill, blank-ID and duplicate drops, leg
+	// cap) run when a record is served, so buffered records behave exactly
+	// like records from a normally sized page. Each serve takes its own
+	// budget reservation for the records it may accept and releases the
+	// unused part afterwards; buffered records hold no reservation while
+	// waiting, so accepted records never exceed granted reservations.
+	var pending []Record
+	var batch Batch
+	batchLen := 0
+	// batchAccepted counts records accepted from the current fetched batch
+	// across all of its serves; no-progress paging (#26) is judged per
+	// fetched batch, once pending drains, not per serve.
+	batchAccepted := 0
 	for {
 		if ctx.Err() != nil {
 			result.Status = LegCancelled
@@ -529,34 +565,43 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 				size = reserve
 			}
 		}
-		batch, err := e.fetch(ctx, provider, leg.Translated, cursor, size)
-		if err != nil {
-			if budget != nil {
-				budget.release(reserve)
+		if len(pending) == 0 {
+			fetchedBatch, err := e.fetch(ctx, provider, leg.Translated, cursor, size)
+			if err != nil {
+				if budget != nil {
+					budget.release(reserve)
+				}
+				failure := AsProviderError(leg.Provider, err)
+				result.Error = failure
+				if ctx.Err() != nil {
+					result.Status = LegCancelled
+				} else {
+					result.Status = LegFailed
+				}
+				break
 			}
-			failure := AsProviderError(leg.Provider, err)
-			result.Error = failure
-			if ctx.Err() != nil {
-				result.Status = LegCancelled
-			} else {
-				result.Status = LegFailed
+			batch = fetchedBatch
+			batchLen = len(batch.Records)
+			pending = batch.Records
+			batchAccepted = 0
+			if batch.Total != nil {
+				total = batch.Total
 			}
-			break
-		}
-		if batch.Total != nil {
-			total = batch.Total
-		}
-		for _, warning := range batch.Warnings {
-			result.Notes = appendNote(result.Notes, warning)
+			for _, warning := range batch.Warnings {
+				result.Notes = appendNote(result.Notes, warning)
+			}
 		}
 		start := len(result.records)
-		for _, record := range batch.Records {
+		consumed := 0
+		for consumed < len(pending) {
 			if fetched >= leg.Cap {
 				break
 			}
-			if budget != nil && reserve > 0 && len(result.records)-start >= reserve {
+			if size > 0 && len(result.records)-start >= size {
 				break
 			}
+			record := pending[consumed]
+			consumed++
 			if record.Provider == "" {
 				record.Provider = leg.Provider
 			}
@@ -574,17 +619,38 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			result.records = append(result.records, record)
 			fetched++
 		}
+		pending = pending[consumed:]
 		if budget != nil {
 			budget.release(reserve - (len(result.records) - start))
 		}
 		if len(result.records) > start {
 			report(Progress{Event: ProgressPage, Provider: leg.Provider, Records: append([]Record(nil), result.records[start:]...), Fetched: fetched})
 		}
+		batchAccepted += len(result.records) - start
+		if len(pending) > 0 {
+			// Records from this batch remain buffered; serve them next
+			// without advancing the cursor or fetching again. Reaching the
+			// leg cap leaves the rest unaccepted and ends the leg capped.
+			// No-progress accounting waits until the batch has drained:
+			// intermediate serves that accept nothing are not yet a
+			// zero-progress page.
+			if fetched >= leg.Cap {
+				result.Status = LegCapped
+				break
+			}
+			continue
+		}
+		if batchAccepted > 0 {
+			zeroAcceptedPages = 0
+		} else {
+			zeroAcceptedPages++
+		}
+		pages++
 		if !batch.HasMore {
 			result.Status = LegComplete
 			break
 		}
-		if len(batch.Records) == 0 {
+		if batchLen == 0 {
 			// A provider that claims more pages but delivered nothing must not
 			// be recorded as complete coverage.
 			result.Notes = appendNote(result.Notes, "provider returned no records while reporting more pages; the leg ended capped rather than complete")
@@ -596,8 +662,24 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			result.Status = LegCapped
 			break
 		}
+		if seenCursors[batch.Next] {
+			result.Notes = appendNote(result.Notes, "provider returned a cursor already seen in this leg; paging stopped before coverage was exhausted")
+			result.Status = LegCapped
+			break
+		}
+		if zeroAcceptedPages >= maxConsecutiveZeroAcceptedPages {
+			result.Notes = appendNote(result.Notes, fmt.Sprintf("provider made no accepted progress for %d consecutive pages; paging stopped before coverage was exhausted", zeroAcceptedPages))
+			result.Status = LegCapped
+			break
+		}
+		seenCursors[batch.Next] = true
 		cursor = batch.Next
 		if fetched >= leg.Cap {
+			result.Status = LegCapped
+			break
+		}
+		if pages > maxPagesPerLeg(leg.Cap) {
+			result.Notes = appendNote(result.Notes, "provider leg reached the maximum pages for its cap; paging stopped before coverage was exhausted")
 			result.Status = LegCapped
 			break
 		}
@@ -606,6 +688,35 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 	result.ReportedTotal = total
 	result.FinishedAt = timestamp()
 	return result
+}
+
+// maxConsecutiveZeroAcceptedPages bounds a leg's consecutive pages that
+// accept nothing new (every record dropped as identifier-less or repeated,
+// or a replay under fresh cursors). Two such pages are tolerated for
+// sparse legitimate paging; the third stops the leg capped instead of
+// hammering the provider until caller cancellation.
+const maxConsecutiveZeroAcceptedPages = 3
+
+// maxPagesPerLeg is the absolute per-leg page bound derived from the leg
+// cap. With the zero-progress rule above, a leg that has not stopped can
+// spend at most two zero-accepted pages before each accepted page, and
+// needs at most cap accepted pages (one accepted record each, the worst
+// legitimate case) to reach its cap: 3*cap pages. The threshold slack
+// keeps the bound from firing on the page that legitimately reaches the
+// cap or completes, so it is defense in depth against a cursor or
+// accounting bug rather than a limit legitimate paging can hit --
+// including sparse-filter adapters whose single Fetch scans many upstream
+// pages and may legitimately yield only one accepted record per engine
+// fetch: those need at most cap fetches, never more.
+func maxPagesPerLeg(legCap int) int {
+	if legCap < 1 {
+		legCap = 1
+	}
+	const maxInt = int(^uint(0) >> 1)
+	if legCap > (maxInt-maxConsecutiveZeroAcceptedPages)/3 {
+		return maxInt
+	}
+	return 3*legCap + maxConsecutiveZeroAcceptedPages
 }
 
 // maxRetryWait bounds a single wait between fetch attempts. A provider

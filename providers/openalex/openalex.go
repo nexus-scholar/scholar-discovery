@@ -306,25 +306,67 @@ func escapeSegments(value string) string {
 	return strings.Join(segments, "/")
 }
 
+// maxAbstractWordSpan bounds the highest word position accepted from a
+// tiny abstract_inverted_index. Scholarly abstracts run to a few hundred
+// words; 10,000 is generous headroom for unusually long abstracts while
+// keeping the accepted span for a small index trivially bounded. Larger
+// spans are accepted only when the index supplies proportionally many
+// positions (see rebuildAbstract), so acceptance is never driven by a
+// claimed position alone.
+const maxAbstractWordSpan = 10_000
+
+// rebuildAbstract reconstructs an abstract from an OpenAlex inverted
+// index without ever allocating in proportion to a claimed position:
+// positions are held sparsely (position -> word) and joined in order.
+//
+// The index is provider-controlled, so a span is accepted only if it is
+// plausible for the entries actually supplied: the highest position must
+// be <= max(maxAbstractWordSpan, 4*totalPositions), where totalPositions
+// counts every non-negative entry. A larger span is pathological (e.g. a
+// single entry claiming position 10^9) and the abstract is dropped ("")
+// rather than rebuilt partial or garbled. Negative positions are ignored.
+// If several words claim the same position, whichever the map iteration
+// assigns last wins, as before.
 func rebuildAbstract(index map[string][]int) string {
 	highest := -1
+	total := 0
 	for _, positions := range index {
 		for _, position := range positions {
+			if position < 0 {
+				continue
+			}
+			total++
 			if position > highest {
 				highest = position
 			}
 		}
 	}
-	if highest < 0 {
+	if total == 0 {
 		return ""
 	}
-	words := make([]string, highest+1)
+	// Reject highest > max(maxAbstractWordSpan, 4*total). The 4*total
+	// comparison is written by division so a MaxInt highest cannot
+	// overflow a multiplication.
+	if highest > maxAbstractWordSpan &&
+		(highest/4 > total || (highest/4 == total && highest%4 != 0)) {
+		return ""
+	}
+	byPosition := make(map[int]string)
 	for word, positions := range index {
 		for _, position := range positions {
-			if position >= 0 && position <= highest {
-				words[position] = word
+			if position >= 0 {
+				byPosition[position] = word
 			}
 		}
+	}
+	ordered := make([]int, 0, len(byPosition))
+	for position := range byPosition {
+		ordered = append(ordered, position)
+	}
+	sort.Ints(ordered)
+	words := make([]string, len(ordered))
+	for i, position := range ordered {
+		words[i] = byPosition[position]
 	}
 	return strings.Join(words, " ")
 }
