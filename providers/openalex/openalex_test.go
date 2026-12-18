@@ -279,26 +279,15 @@ func TestTranslateTypesAndSort(t *testing.T) {
 		}
 	}
 
-	// An unmappable token blocks the whole dimension: no partial filter.
+	// Out-of-vocabulary tokens/presets are rejected by Query.Validate before
+	// translation. OpenAlex maps every in-vocabulary type token, so the
+	// whole-dimension Unapplied path is unreachable for Types here; the
+	// closed vocabulary is the guard (see core contract tests).
 	query = base()
 	query.Types = []string{"article", "bogus"}
 	query.Sort = "oldest"
-	translated, err = provider.Translate(query)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !contains(translated.Unapplied, "types") || !contains(translated.Unapplied, "sort") {
-		t.Fatalf("unapplied = %+v, want types and sort", translated.Unapplied)
-	}
-	params = paramsOf(translated)
-	if strings.Contains(params["filter"], "type:") {
-		t.Fatalf("partial type filter sent: %q", params["filter"])
-	}
-	if _, sent := params["sort"]; sent {
-		t.Fatalf("unknown sort preset sent a sort param: %+v", params)
-	}
-	if !hasNote(translated.Notes, "bogus") {
-		t.Fatalf("expected a note naming the unmappable type: %+v", translated.Notes)
+	if _, err := provider.Translate(query); err == nil {
+		t.Fatal("expected validation error for out-of-vocabulary type/sort")
 	}
 
 	// No types or sort requested reports neither dimension.

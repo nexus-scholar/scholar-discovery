@@ -386,14 +386,11 @@ func TestTranslateTypesAndSort(t *testing.T) {
 		t.Fatalf("expected a cursor note for newest: %+v", translated.Notes)
 	}
 
+	// Unknown sort presets are rejected by Query.Validate before translation.
 	query = base()
 	query.Sort = "oldest"
-	translated, err = provider.Translate(query)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !contains(translated.Unapplied, "sort") {
-		t.Fatalf("unknown preset not unapplied: %+v", translated.Unapplied)
+	if _, err := provider.Translate(query); err == nil {
+		t.Fatal("expected validation error for unknown sort preset")
 	}
 
 	// No types or sort requested reports neither dimension.
