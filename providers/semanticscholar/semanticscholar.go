@@ -56,7 +56,7 @@ func (p *Provider) Describe() discovery.Descriptor {
 		Key: Key, Label: "Semantic Scholar", Version: "semantic-scholar-v1",
 		Available:  p.config.Enabled,
 		Purposes:   []string{discovery.PurposeHarvest, discovery.PurposeExploratory, discovery.PurposeRecall},
-		Credential: "not_required",
+		Credential: discovery.CredentialNotRequired,
 		Capabilities: discovery.Capabilities{
 			Search: true, BooleanOperators: true, FieldedSearch: false, YearRange: true,
 			LanguageFilter: false, OpenAccessFilter: true, CursorPaging: true, ResolveByDOI: true, ResolveByID: false,
@@ -68,7 +68,7 @@ func (p *Provider) Describe() discovery.Descriptor {
 		descriptor.DisabledReason = "live provider access is disabled; set NEXUS_DISCOVERY=live"
 	}
 	if p.key() != "" {
-		descriptor.Credential = "present"
+		descriptor.Credential = discovery.CredentialPresent
 	}
 	return descriptor
 }
@@ -101,35 +101,35 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 		params = append(params, discovery.Param{Name: "year", Value: year})
 	}
 	if query.FromYear != nil {
-		translated.Applied = append(translated.Applied, "from_year")
+		translated.Applied = append(translated.Applied, discovery.DimensionFromYear)
 	}
 	if query.ToYear != nil {
-		translated.Applied = append(translated.Applied, "to_year")
+		translated.Applied = append(translated.Applied, discovery.DimensionToYear)
 	}
 	if tokens := normalizedTokens(query.Types); len(tokens) > 0 {
 		mapped, unmapped := mapTypes(tokens)
 		if len(unmapped) == 0 {
 			params = append(params, discovery.Param{Name: "publicationTypes", Value: strings.Join(mapped, ",")})
-			translated.Applied = append(translated.Applied, "types")
+			translated.Applied = append(translated.Applied, discovery.DimensionTypes)
 		} else {
-			translated.Unapplied = append(translated.Unapplied, "types")
+			translated.Unapplied = append(translated.Unapplied, discovery.DimensionTypes)
 			translated.Notes = append(translated.Notes, fmt.Sprintf("Semantic Scholar has no publication type for %s; no publicationTypes filter was sent", strings.Join(unmapped, ", ")))
 		}
 	}
 	if value, unapplied, note := semanticScholarSort(query.Sort); value != "" {
 		params = append(params, discovery.Param{Name: "sort", Value: value})
-		translated.Applied = append(translated.Applied, "sort")
+		translated.Applied = append(translated.Applied, discovery.DimensionSort)
 	} else if unapplied {
-		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionSort)
 		translated.Notes = append(translated.Notes, note)
 	}
 	if query.OpenAccess {
 		params = append(params, discovery.Param{Name: "openAccessPdf"})
-		translated.Applied = append(translated.Applied, "open_access")
+		translated.Applied = append(translated.Applied, discovery.DimensionOpenAccess)
 		translated.Notes = append(translated.Notes, "the open-access filter keeps only papers with a public PDF, so open access without a public PDF may be excluded")
 	}
 	if len(query.Languages) > 0 {
-		translated.Unapplied = append(translated.Unapplied, "languages")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionLanguages)
 		translated.Notes = append(translated.Notes, "Semantic Scholar cannot filter by language; the requested languages remain plan metadata")
 	}
 	translated.Params = params
@@ -403,8 +403,8 @@ func (p *Provider) key() string {
 // mapping either; any unmapped token makes the whole dimension
 // unapplied, so no partial filter is sent.
 var semanticScholarTypes = map[string]string{
-	"article": "JournalArticle", "book": "Book", "dataset": "Dataset",
-	"review": "Review",
+	discovery.TypeArticle: "JournalArticle", discovery.TypeBook: "Book", discovery.TypeDataset: "Dataset",
+	discovery.TypeReview: "Review",
 }
 
 // mapTypes returns the publicationTypes values for the requested tokens
@@ -428,13 +428,13 @@ func mapTypes(tokens []string) (mapped, unmapped []string) {
 // applied nor unapplied.
 func semanticScholarSort(preset string) (value string, unapplied bool, note string) {
 	switch strings.ToLower(strings.TrimSpace(preset)) {
-	case "":
+	case discovery.SortDefault:
 		return "", false, ""
-	case "newest":
+	case discovery.SortNewest:
 		return "publicationDate:desc", false, ""
-	case "most_cited":
+	case discovery.SortMostCited:
 		return "citationCount:desc", false, ""
-	case "relevance":
+	case discovery.SortRelevance:
 		return "", true, "Semantic Scholar bulk search has no relevance ordering (its default sort is paperId ascending); no sort was sent"
 	default:
 		return "", true, fmt.Sprintf("Semantic Scholar has no sort for preset %q; no sort was sent", strings.TrimSpace(preset))

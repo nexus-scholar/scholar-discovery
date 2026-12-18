@@ -1,6 +1,6 @@
 # Proposed v1 specification
 
-**Status:** Design proposal, not the current implementation or a released API. Names and details may change before a stable v1. The current code is an extraction with partial support; verify behavior against tests and code.
+**Status:** v1 contract freeze candidate — the public API and serialized shapes are proposed for freeze (see the schema-versioning and citation-scope decisions below), but this is not yet a released or stable v1. The freeze remains pending three gates: a regression audit, the Nexus integration exercise, and docs reconciliation. Until those gates pass, names and details may still change; verify behavior against tests and code. The release acceptance checklist below stays unchecked until each item is actually verified.
 
 ## Product goal
 
@@ -35,7 +35,7 @@ A Go developer can integrate scholarly discovery into an application, understand
 - Provide blocking execution and page/record progress delivery. Bound concurrency, request count or pages, records, retry attempts, and elapsed time; support context cancellation. Explain whether each limit applies per provider or per run. For records, `Limit` is per provider leg and `TotalLimit` is a per-run cap enforced exactly by reservation across concurrent legs; when it stops a leg, that leg is capped and noted and `Result.BudgetExhausted` is true.
 - Provide per-provider statuses, counts, warnings, translated queries, and typed, sanitized errors. A provider failure must not silently discard successful results. Distinguish no matches, incomplete coverage, cancellation, and failure.
 - Progress events identify the provider, event type, and cumulative counts. Document callback ordering, concurrency, backpressure, cancellation, and whether streamed records can later receive duplicate annotations. A final outcome remains available.
-- Support identifier lookup where available. Citation operations may be included only if their behavior and capability differences are documented and tested.
+- Support identifier lookup where available. Citation operations are in v1 as a direct-call surface only (see the design decision below): `PlanCitations` plans offline and the caller drives `CitationPage` with caller-owned bounds; the engine never executes citation runs.
 - Make duplicate handling explicit: preserve source records, annotate evidence rather than silently merging, and document matching rules and limitations.
 
 ### 4. Records and provenance
@@ -83,8 +83,8 @@ MCP server, LLM calls, autonomous agents, hosted services, durable queues, datab
 
 ## Design questions to resolve during implementation
 
-- The exact public Go API and JSON schema versioning strategy.
+- Schema versioning: **decided.** `Plan.SchemaVersion` (`json:"schema_version"`) is stamped `1` by `Plan` and included in the plan digest (always serialized into the digest input, even when `0`). `0` denotes a legacy pre-freeze plan: it still unmarshals and runs (Run revalidates regardless of digest), but its stored pre-freeze digest is unverifiable against the freeze digest. The exact public Go API is otherwise part of the freeze candidate above, pending the regression-audit, Nexus, and docs gates.
 - The smallest common record model and safe representation of provider-specific fields.
 - Precise strict-mode equivalence rules and per-provider translation diagnostics.
 - Default global vs per-provider budget allocation and ordering guarantees for streamed events.
-- Whether citation traversal meets the same quality bar in v1 or should be deferred.
+- Citation traversal in v1: **decided** — in v1 as a direct-call surface only (`Engine.PlanCitations` plus caller-driven `CitationPage`, with caller-owned bounds). The engine does not execute citation runs.

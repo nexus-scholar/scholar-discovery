@@ -484,3 +484,18 @@ func TestEngineHonoursRetryAfterFromHTTP429(t *testing.T) {
 		t.Fatalf("retry took %v, want about 1s", elapsed)
 	}
 }
+
+func TestGetWithNilClientUsesDefaultClient(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+
+	body, err := Get(context.Background(), nil, "test", server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != `{"ok":true}` {
+		t.Fatalf("body = %s", body)
+	}
+}

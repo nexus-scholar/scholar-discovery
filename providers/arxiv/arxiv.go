@@ -75,7 +75,7 @@ func (p *Provider) Describe() discovery.Descriptor {
 		Key: Key, Label: "arXiv", Version: "arxiv-v1",
 		Available:  p.config.Enabled,
 		Purposes:   []string{discovery.PurposeHarvest, discovery.PurposeExploratory, discovery.PurposeRecall},
-		Credential: "not_required",
+		Credential: discovery.CredentialNotRequired,
 		Capabilities: discovery.Capabilities{
 			Search: true, BooleanOperators: true, FieldedSearch: true, YearRange: false,
 			LanguageFilter: false, OpenAccessFilter: true, CursorPaging: true, ResolveByDOI: false, ResolveByID: true,
@@ -124,24 +124,24 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 		params = append(params, discovery.Param{Name: paramToYear, Value: strconv.Itoa(*query.ToYear)})
 	}
 	if query.FromYear != nil || query.ToYear != nil {
-		translated.Unapplied = append(translated.Unapplied, "year_range")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionYearRange)
 		translated.Notes = append(translated.Notes, "arXiv has no publication-year filter; the requested years are applied locally to each record's submission year and no provider total is reported")
 	}
 	if len(query.Languages) > 0 {
-		translated.Unapplied = append(translated.Unapplied, "languages")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionLanguages)
 		translated.Notes = append(translated.Notes, "arXiv cannot filter by language; the requested languages remain plan metadata")
 	}
 	if query.OpenAccess {
-		translated.Applied = append(translated.Applied, "open_access")
+		translated.Applied = append(translated.Applied, discovery.DimensionOpenAccess)
 		translated.Notes = append(translated.Notes, "all arXiv records are open access, so an open-access request needs no filter parameter")
 	}
 	// Types: every arXiv record is a preprint, so only an exactly-{preprint}
 	// request is trivially true; any other requested set cannot be expressed.
-	if types := normalizedTypes(query.Types); len(types) == 1 && types[0] == "preprint" {
-		translated.Applied = append(translated.Applied, "types")
+	if types := normalizedTypes(query.Types); len(types) == 1 && types[0] == discovery.TypePreprint {
+		translated.Applied = append(translated.Applied, discovery.DimensionTypes)
 		translated.Notes = append(translated.Notes, "every arXiv record is a preprint, so the requested types=[preprint] is trivially true and needs no filter parameter")
 	} else if len(types) > 0 {
-		translated.Unapplied = append(translated.Unapplied, "types")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionTypes)
 		translated.Notes = append(translated.Notes, "arXiv records are all preprints; the requested types ("+strings.Join(types, ", ")+") cannot be expressed exactly, so no type filter was applied")
 	}
 	// Sort: newest is submission-date descending via the documented
@@ -149,21 +149,21 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 	// Relevance sends no sort parameter (the provider default) and is
 	// deliberately reported in neither Applied nor Unapplied.
 	switch strings.ToLower(strings.TrimSpace(query.Sort)) {
-	case "":
-	case "relevance":
+	case discovery.SortDefault:
+	case discovery.SortRelevance:
 		translated.Notes = append(translated.Notes, "a relevance sort sends no sortBy/sortOrder parameters and uses arXiv's default relevance ordering; sort is not reported as applied")
-	case "newest":
+	case discovery.SortNewest:
 		params = append(params,
 			discovery.Param{Name: paramSortBy, Value: "submittedDate"},
 			discovery.Param{Name: paramSortOrder, Value: "descending"},
 		)
-		translated.Applied = append(translated.Applied, "sort")
+		translated.Applied = append(translated.Applied, discovery.DimensionSort)
 		translated.Notes = append(translated.Notes, "results are sorted newest first by submission date (sortBy=submittedDate&sortOrder=descending)")
-	case "most_cited":
-		translated.Unapplied = append(translated.Unapplied, "sort")
+	case discovery.SortMostCited:
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionSort)
 		translated.Notes = append(translated.Notes, "arXiv has no citation-count sort, so the requested most_cited sort was not applied")
 	default:
-		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionSort)
 		translated.Notes = append(translated.Notes, "the requested sort preset ("+strings.TrimSpace(query.Sort)+") is not expressible by arXiv, so no sort was applied")
 	}
 	translated.Params = params

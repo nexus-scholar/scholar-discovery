@@ -62,7 +62,7 @@ func (f *Fake) Describe() Descriptor {
 		Key: f.Key, Label: f.Label, Version: "fake-v1",
 		Available: f.Available, DisabledReason: f.Disabled,
 		Purposes:   []string{PurposeHarvest, PurposeExploratory, PurposeRecall},
-		Credential: "not_required", Capabilities: capabilities,
+		Credential: CredentialNotRequired, Capabilities: capabilities,
 	}
 }
 
@@ -77,25 +77,25 @@ func (f *Fake) Translate(q Query) (TranslatedQuery, error) {
 		Applied:  []string{"concepts"},
 	}
 	if len(q.Languages) > 0 {
-		translated.Unapplied = append(translated.Unapplied, "languages")
+		translated.Unapplied = append(translated.Unapplied, DimensionLanguages)
 		translated.Notes = append(translated.Notes, "fake provider records the requested languages but does not filter by them")
 	}
 	if q.FromYear != nil || q.ToYear != nil {
-		translated.Unapplied = append(translated.Unapplied, "year_range")
+		translated.Unapplied = append(translated.Unapplied, DimensionYearRange)
 		translated.Notes = append(translated.Notes, "fake provider records the requested year range but does not filter by it")
 	}
 	if q.OpenAccess {
-		translated.Unapplied = append(translated.Unapplied, "open_access")
+		translated.Unapplied = append(translated.Unapplied, DimensionOpenAccess)
 		translated.Notes = append(translated.Notes, "fake provider records the open-access request but does not filter by it")
 	}
 	if len(q.Types) > 0 {
-		translated.Unapplied = append(translated.Unapplied, "types")
+		translated.Unapplied = append(translated.Unapplied, DimensionTypes)
 		translated.Notes = append(translated.Notes, "fake provider records the requested types but does not filter by them")
 	}
 	// Relevance is the default ordering, so it is treated as applied (a no-op)
 	// rather than reported unapplied; any other requested sort is not applied.
-	if sort := strings.ToLower(strings.TrimSpace(q.Sort)); sort != "" && sort != "relevance" {
-		translated.Unapplied = append(translated.Unapplied, "sort")
+	if sort := strings.ToLower(strings.TrimSpace(q.Sort)); sort != SortDefault && sort != SortRelevance {
+		translated.Unapplied = append(translated.Unapplied, DimensionSort)
 		translated.Notes = append(translated.Notes, "fake provider records the requested sort order but does not apply it")
 	}
 	return translated, nil

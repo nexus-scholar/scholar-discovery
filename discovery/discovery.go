@@ -24,15 +24,19 @@ const (
 	PurposeRecall      = "recall"
 )
 
+// Run statuses. Consumers must tolerate unknown status strings: a future
+// version or provider may emit values these constants do not name, and
+// persisted results carrying them must still decode and be handled (for
+// example as neither succeeded nor failed) rather than rejected.
 const (
-	RunRunning     = "running"
-	RunSucceeded   = "succeeded"
-	RunPartial     = "partial"
-	RunFailed      = "failed"
-	RunCancelled   = "cancelled"
-	RunInterrupted = "interrupted"
+	RunSucceeded = "succeeded"
+	RunPartial   = "partial"
+	RunFailed    = "failed"
+	RunCancelled = "cancelled"
 )
 
+// Leg statuses. Consumers must tolerate unknown status strings for the same
+// reason as run statuses above.
 const (
 	LegComplete  = "complete"
 	LegCapped    = "capped"
@@ -41,6 +45,9 @@ const (
 	LegSkipped   = "skipped"
 )
 
+// ProviderError codes. Consumers must tolerate unknown code strings for the
+// same reason as run statuses above: treat an unrecognized code as an
+// unspecified failure, not as a decode error.
 const (
 	CodeAuth            = "auth_required"
 	CodeRateLimited     = "rate_limited"
@@ -50,6 +57,56 @@ const (
 	CodeNotFound        = "not_found"
 	CodeNetwork         = "network"
 	CodeProvider        = "provider_error"
+)
+
+// Sort presets for Query.Sort. SortDefault is the empty unset value: it
+// names the default (provider relevance) ordering explicitly so callers
+// need not spell the zero value as a bare "" literal.
+const (
+	SortDefault   = ""
+	SortRelevance = "relevance"
+	SortNewest    = "newest"
+	SortMostCited = "most_cited"
+)
+
+// Publication types for Query.Types: the closed query vocabulary. This is
+// not Record.Type's vocabulary (see Record.Type).
+const (
+	TypeArticle      = "article"
+	TypeBook         = "book"
+	TypeDataset      = "dataset"
+	TypeDissertation = "dissertation"
+	TypePreprint     = "preprint"
+	TypeReview       = "review"
+)
+
+// CapSource values for PlannedLeg.CapSource and LegResult.CapSource: why
+// the leg cap has its value.
+const (
+	CapSourceRequest         = "request"
+	CapSourceProviderCeiling = "provider_ceiling"
+	CapSourceEngineCeiling   = "engine_ceiling"
+)
+
+// Credential values for Descriptor.Credential: how a provider's credential
+// state is reported (presence only, never a value).
+const (
+	CredentialNotRequired         = "not_required"
+	CredentialPresent             = "present"
+	CredentialKeylessSharedBudget = "keyless_shared_budget"
+)
+
+// Dimension names used in TranslatedQuery.Applied/Unapplied and in strict
+// planning refusals: the requested semantic dimensions a translation may
+// report as applied or unapplied.
+const (
+	DimensionFromYear   = "from_year"
+	DimensionToYear     = "to_year"
+	DimensionYearRange  = "year_range"
+	DimensionLanguages  = "languages"
+	DimensionOpenAccess = "open_access"
+	DimensionTypes      = "types"
+	DimensionSort       = "sort"
 )
 
 const (
@@ -66,7 +123,10 @@ const (
 var languageCode = regexp.MustCompile(`^[a-z]{2,3}(-[a-z0-9]{2,8})*$`)
 
 // Invalid is a request-shape refusal. Field names the input the caller can fix.
-type Invalid struct{ Field, Message string }
+type Invalid struct {
+	Field   string `json:"field"`
+	Message string `json:"message"`
+}
 
 func (e *Invalid) Error() string { return e.Field + ": " + e.Message }
 
@@ -181,13 +241,13 @@ func (q Query) Validate() error {
 	}
 	for i, publicationType := range q.Types {
 		switch strings.ToLower(strings.TrimSpace(publicationType)) {
-		case "article", "book", "dataset", "dissertation", "preprint", "review":
+		case TypeArticle, TypeBook, TypeDataset, TypeDissertation, TypePreprint, TypeReview:
 		default:
 			return invalid(fmt.Sprintf("query.types[%d]", i), "use article, book, dataset, dissertation, preprint or review")
 		}
 	}
 	switch strings.ToLower(strings.TrimSpace(q.Sort)) {
-	case "", "relevance", "newest", "most_cited":
+	case SortDefault, SortRelevance, SortNewest, SortMostCited:
 	default:
 		return invalid("query.sort", "use relevance, newest or most_cited")
 	}
@@ -297,7 +357,13 @@ type Record struct {
 	Authors    []string `json:"authors"`
 	Abstract   string   `json:"abstract,omitempty"`
 	Venue      string   `json:"venue,omitempty"`
-	Type       string   `json:"type,omitempty"`
+	// Type is the provider's own native type string, passed through
+	// verbatim by the adapter. It is NOT the closed Query.Types
+	// vocabulary (TypeArticle, TypeBook, ...): providers use their own
+	// values (for example "journal-article"), and consumers must
+	// tolerate unknown type strings rather than assuming the query
+	// vocabulary.
+	Type string `json:"type,omitempty"`
 	// OpenAccess is tri-state: nil means unknown (the provider made no access
 	// claim), while a non-nil pointer is the provider's answer (true = open
 	// access, false = not open access). It marshals as explicit null when
@@ -351,8 +417,11 @@ type Capabilities struct {
 }
 
 type Descriptor struct {
-	Key            string `json:"key"`
-	Label          string `json:"label"`
+	Key   string `json:"key"`
+	Label string `json:"label"`
+	// Version is a free-form provider version string (for example
+	// "openalex-v1"). It is informational only: no ordering or
+	// compatibility is implied by its value.
 	Version        string `json:"version"`
 	Available      bool   `json:"available"`
 	DisabledReason string `json:"disabled_reason,omitempty"`

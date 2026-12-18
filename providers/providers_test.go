@@ -8,6 +8,12 @@ import (
 	"time"
 
 	"github.com/nexus-scholar/scholar-discovery/discovery"
+	"github.com/nexus-scholar/scholar-discovery/providers/arxiv"
+	"github.com/nexus-scholar/scholar-discovery/providers/biorxiv"
+	"github.com/nexus-scholar/scholar-discovery/providers/crossref"
+	"github.com/nexus-scholar/scholar-discovery/providers/openalex"
+	"github.com/nexus-scholar/scholar-discovery/providers/pubmed"
+	"github.com/nexus-scholar/scholar-discovery/providers/semanticscholar"
 )
 
 func TestNewRegistersEveryProviderInPlanOrder(t *testing.T) {
@@ -57,6 +63,31 @@ func TestPubMedAPIKeyIsWiredThroughProvidersConfig(t *testing.T) {
 		}
 	}
 	t.Fatal("pubmed provider was not registered")
+}
+
+// A zero-value adapter (constructed without New, so its HTTP client and
+// BaseURL are unset) must not panic: Fetch reaches the httpx nil-client
+// fallback and fails as a transport error against the empty base URL.
+func TestZeroValueProvidersFetchDoesNotPanic(t *testing.T) {
+	providers := []discovery.Provider{
+		&openalex.Provider{},
+		&crossref.Provider{},
+		&semanticscholar.Provider{},
+		&arxiv.Provider{},
+		&pubmed.Provider{},
+		&biorxiv.Provider{},
+	}
+	query := discovery.Query{Concepts: []discovery.Concept{{Terms: []string{"science"}}}}
+	for _, provider := range providers {
+		descriptor := provider.Describe()
+		translated, err := provider.Translate(query)
+		if err != nil {
+			t.Fatalf("%s: Translate(zero value) error = %v", descriptor.Key, err)
+		}
+		if _, err := provider.Fetch(context.Background(), translated, discovery.Cursor{}, 10); err == nil {
+			t.Errorf("%s: zero-value Fetch succeeded with an empty BaseURL, want a transport error", descriptor.Key)
+		}
+	}
 }
 
 func TestBudgetedClientsAreIsolatedFromEachOtherAndTheCaller(t *testing.T) {

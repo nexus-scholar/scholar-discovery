@@ -57,7 +57,7 @@ func (p *Provider) Describe() discovery.Descriptor {
 		Key: Key, Label: "OpenAlex", Version: "openalex-v1",
 		Available:  p.config.Enabled,
 		Purposes:   []string{discovery.PurposeHarvest, discovery.PurposeExploratory, discovery.PurposeRecall},
-		Credential: "keyless_shared_budget",
+		Credential: discovery.CredentialKeylessSharedBudget,
 		Capabilities: discovery.Capabilities{
 			Search: true, BooleanOperators: true, FieldedSearch: true, YearRange: true,
 			LanguageFilter: true, OpenAccessFilter: true, CursorPaging: true, ResolveByDOI: true, ResolveByID: true,
@@ -69,7 +69,7 @@ func (p *Provider) Describe() discovery.Descriptor {
 		descriptor.DisabledReason = "live provider access is disabled; set NEXUS_DISCOVERY=live"
 	}
 	if p.key() != "" {
-		descriptor.Credential = "present"
+		descriptor.Credential = discovery.CredentialPresent
 	}
 	return descriptor
 }
@@ -94,27 +94,27 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 	filters := []string{"title_and_abstract.search:" + query.Boolean()}
 	if query.FromYear != nil {
 		filters = append(filters, "from_publication_date:"+strconv.Itoa(*query.FromYear)+"-01-01")
-		translated.Applied = append(translated.Applied, "from_year")
+		translated.Applied = append(translated.Applied, discovery.DimensionFromYear)
 	}
 	if query.ToYear != nil {
 		filters = append(filters, "to_publication_date:"+strconv.Itoa(*query.ToYear)+"-12-31")
-		translated.Applied = append(translated.Applied, "to_year")
+		translated.Applied = append(translated.Applied, discovery.DimensionToYear)
 	}
 	if len(query.Languages) > 0 {
 		filters = append(filters, "language:"+strings.Join(query.Languages, "|"))
-		translated.Applied = append(translated.Applied, "languages")
+		translated.Applied = append(translated.Applied, discovery.DimensionLanguages)
 	}
 	if query.OpenAccess {
 		filters = append(filters, "is_oa:true")
-		translated.Applied = append(translated.Applied, "open_access")
+		translated.Applied = append(translated.Applied, discovery.DimensionOpenAccess)
 	}
 	if tokens := normalizedTokens(query.Types); len(tokens) > 0 {
 		mapped, unmapped := mapTypes(tokens)
 		if len(unmapped) == 0 {
 			filters = append(filters, "type:"+strings.Join(mapped, "|"))
-			translated.Applied = append(translated.Applied, "types")
+			translated.Applied = append(translated.Applied, discovery.DimensionTypes)
 		} else {
-			translated.Unapplied = append(translated.Unapplied, "types")
+			translated.Unapplied = append(translated.Unapplied, discovery.DimensionTypes)
 			translated.Notes = append(translated.Notes, fmt.Sprintf("OpenAlex has no matching work type for %s; no type filter was sent", strings.Join(unmapped, ", ")))
 		}
 	}
@@ -126,10 +126,10 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 	translated.Params = []discovery.Param{{Name: "filter", Value: strings.Join(filters, ",")}}
 	if sortParam != "" {
 		translated.Params = append(translated.Params, discovery.Param{Name: "sort", Value: sortParam})
-		translated.Applied = append(translated.Applied, "sort")
+		translated.Applied = append(translated.Applied, discovery.DimensionSort)
 	}
 	if sortUnapplied {
-		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionSort)
 		translated.Notes = append(translated.Notes, sortNote)
 	}
 	sort.Strings(translated.Applied)
@@ -407,8 +407,8 @@ func firstNonEmpty(values ...string) string {
 // work-types vocabulary). Tokens outside the closed vocabulary have no
 // mapping and make the whole dimension unapplied.
 var openAlexWorkTypes = map[string]string{
-	"article": "article", "book": "book", "dataset": "dataset",
-	"dissertation": "dissertation", "preprint": "preprint", "review": "review",
+	discovery.TypeArticle: "article", discovery.TypeBook: "book", discovery.TypeDataset: "dataset",
+	discovery.TypeDissertation: "dissertation", discovery.TypePreprint: "preprint", discovery.TypeReview: "review",
 }
 
 // mapTypes returns the OpenAlex type values for the requested tokens in
@@ -429,13 +429,13 @@ func mapTypes(tokens []string) (mapped, unmapped []string) {
 // unknown preset is unapplied with an explanatory note.
 func openAlexSort(preset string) (value string, unapplied bool, note string) {
 	switch strings.ToLower(strings.TrimSpace(preset)) {
-	case "":
+	case discovery.SortDefault:
 		return "", false, ""
-	case "relevance":
+	case discovery.SortRelevance:
 		return "relevance_score:desc", false, ""
-	case "newest":
+	case discovery.SortNewest:
 		return "publication_date:desc", false, ""
-	case "most_cited":
+	case discovery.SortMostCited:
 		return "cited_by_count:desc", false, ""
 	default:
 		return "", true, fmt.Sprintf("OpenAlex has no sort for preset %q; no sort was sent", strings.TrimSpace(preset))

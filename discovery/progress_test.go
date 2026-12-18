@@ -50,17 +50,31 @@ func TestProgressEventJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), `"event":"page"`) || strings.Contains(string(raw), `"Event":`) {
-		t.Fatalf("marshaled progress = %s, want lowercase event key only", raw)
+	for _, want := range []string{`"event":"page"`, `"provider":"fake"`, `"records":null`, `"fetched":1`} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("marshaled progress = %s, want snake_case key %s", raw, want)
+		}
 	}
-	if !strings.Contains(string(raw), `"Provider":"fake"`) || !strings.Contains(string(raw), `"Fetched":1`) {
-		t.Fatalf("marshaled progress = %s, want existing capitalized keys unchanged", raw)
+	for _, unwanted := range []string{`"Event":`, `"Provider":`, `"Records":`, `"Fetched":`} {
+		if strings.Contains(string(raw), unwanted) {
+			t.Fatalf("marshaled progress = %s, want no capitalized key %s", raw, unwanted)
+		}
 	}
-	var legacy Progress
-	if err := json.Unmarshal([]byte(`{"Provider":"fake","Fetched":1}`), &legacy); err != nil {
+	// Snake_case payload round-trips.
+	var decoded Progress
+	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if legacy.Event != "" || legacy.Provider != "fake" || legacy.Fetched != 1 {
-		t.Fatalf("legacy progress = %#v, want empty Event", legacy)
+	if decoded.Event != ProgressPage || decoded.Provider != "fake" || decoded.Fetched != 1 {
+		t.Fatalf("decoded progress = %#v", decoded)
+	}
+	// Legacy pre-freeze payloads used capitalized keys and had no Event;
+	// Go's case-insensitive matching still decodes them.
+	var legacy Progress
+	if err := json.Unmarshal([]byte(`{"Provider":"fake","Records":[{"provider_id":"1"}],"Fetched":1}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Event != "" || legacy.Provider != "fake" || legacy.Fetched != 1 || len(legacy.Records) != 1 || legacy.Records[0].ProviderID != "1" {
+		t.Fatalf("legacy progress = %#v, want empty Event with legacy fields decoded", legacy)
 	}
 }

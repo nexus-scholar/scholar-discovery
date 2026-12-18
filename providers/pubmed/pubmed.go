@@ -50,10 +50,10 @@ const (
 // exact [pt] mapping: one unmappable token makes the whole types
 // dimension unapplied rather than a partial filter.
 var pubmedPublicationTypes = map[string]string{
-	"article":  "Journal Article",
-	"dataset":  "Dataset",
-	"preprint": "Preprint",
-	"review":   "Review",
+	discovery.TypeArticle:  "Journal Article",
+	discovery.TypeDataset:  "Dataset",
+	discovery.TypePreprint: "Preprint",
+	discovery.TypeReview:   "Review",
 }
 
 // Config holds PubMed adapter settings. APIKey takes a lookup rather than
@@ -97,7 +97,7 @@ func (p *Provider) Describe() discovery.Descriptor {
 		Key: Key, Label: "PubMed", Version: "pubmed-v1",
 		Available:  p.config.Enabled,
 		Purposes:   []string{discovery.PurposeHarvest, discovery.PurposeExploratory, discovery.PurposeRecall},
-		Credential: "not_required",
+		Credential: discovery.CredentialNotRequired,
 		Capabilities: discovery.Capabilities{
 			Search: true, BooleanOperators: true, FieldedSearch: true, YearRange: true,
 			LanguageFilter: false, OpenAccessFilter: false, CursorPaging: true, ResolveByDOI: true, ResolveByID: true,
@@ -108,7 +108,7 @@ func (p *Provider) Describe() discovery.Descriptor {
 		descriptor.DisabledReason = "live provider access is disabled; set NEXUS_DISCOVERY=live"
 	}
 	if p.key() != "" {
-		descriptor.Credential = "present"
+		descriptor.Credential = discovery.CredentialPresent
 	}
 	return descriptor
 }
@@ -148,10 +148,10 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 	if query.FromYear != nil || query.ToYear != nil {
 		text = "(" + text + ") AND " + dateClause(query.FromYear, query.ToYear)
 		if query.FromYear != nil {
-			translated.Applied = append(translated.Applied, "from_year")
+			translated.Applied = append(translated.Applied, discovery.DimensionFromYear)
 		}
 		if query.ToYear != nil {
-			translated.Applied = append(translated.Applied, "to_year")
+			translated.Applied = append(translated.Applied, discovery.DimensionToYear)
 		}
 		translated.Notes = append(translated.Notes, "the year range is sent as PubMed publication-date syntax such as 2018:2024[dp], which includes both print and electronic publication dates")
 		if query.FromYear == nil || query.ToYear == nil {
@@ -159,11 +159,11 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 		}
 	}
 	if len(query.Languages) > 0 {
-		translated.Unapplied = append(translated.Unapplied, "languages")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionLanguages)
 		translated.Notes = append(translated.Notes, "PubMed indexes languages with its own three-letter values, so the requested ISO codes are not mapped; they remain plan metadata")
 	}
 	if query.OpenAccess {
-		translated.Unapplied = append(translated.Unapplied, "open_access")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionOpenAccess)
 		translated.Notes = append(translated.Notes, "PubMed search has no open-access filter; no access claim is made for its records")
 	}
 	// Types: every requested token must have an exact [pt] mapping or the
@@ -188,10 +188,10 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 				clause = "(" + clause + ")"
 			}
 			text = "(" + text + ") AND " + clause
-			translated.Applied = append(translated.Applied, "types")
+			translated.Applied = append(translated.Applied, discovery.DimensionTypes)
 			translated.Notes = append(translated.Notes, "the requested types are sent as PubMed publication types: "+strings.Join(mappings, ", ")+"; PubMed publication types automatically include narrower publication types in a search")
 		} else {
-			translated.Unapplied = append(translated.Unapplied, "types")
+			translated.Unapplied = append(translated.Unapplied, discovery.DimensionTypes)
 			translated.Notes = append(translated.Notes, "at least one requested type ("+strings.Join(types, ", ")+") has no exact PubMed publication-type [pt] mapping, so no partial publication-type filter was applied")
 		}
 	}
@@ -201,20 +201,21 @@ func (p *Provider) Translate(query discovery.Query) (discovery.TranslatedQuery, 
 	// most-recent list, not the relevance ranking.
 	params := []discovery.Param{{Name: paramTerm, Value: text}}
 	switch strings.ToLower(strings.TrimSpace(query.Sort)) {
-	case "":
-	case "relevance":
+	case discovery.SortDefault:
+	case discovery.SortRelevance:
+		// ESearch's own sort parameter value, not the query preset.
 		params = append(params, discovery.Param{Name: paramSort, Value: "relevance"})
-		translated.Applied = append(translated.Applied, "sort")
+		translated.Applied = append(translated.Applied, discovery.DimensionSort)
 		translated.Notes = append(translated.Notes, "results are sorted by ESearch relevance ranking (sort=relevance); omitting the parameter would return a most-recent list instead")
-	case "newest":
+	case discovery.SortNewest:
 		params = append(params, discovery.Param{Name: paramSort, Value: "pub_date"})
-		translated.Applied = append(translated.Applied, "sort")
+		translated.Applied = append(translated.Applied, discovery.DimensionSort)
 		translated.Notes = append(translated.Notes, "results are sorted newest first by publication date (ESearch sort=pub_date is a descending publication-date sort)")
-	case "most_cited":
-		translated.Unapplied = append(translated.Unapplied, "sort")
+	case discovery.SortMostCited:
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionSort)
 		translated.Notes = append(translated.Notes, "ESearch has no citation-count sort, so the requested most_cited sort was not applied")
 	default:
-		translated.Unapplied = append(translated.Unapplied, "sort")
+		translated.Unapplied = append(translated.Unapplied, discovery.DimensionSort)
 		translated.Notes = append(translated.Notes, "the requested sort preset ("+strings.TrimSpace(query.Sort)+") is not expressible by PubMed ESearch, so no sort was applied")
 	}
 	translated.Notes = append(translated.Notes, "PubMed pages with retstart offsets, so results can repeat or shift when the index changes between pages")
