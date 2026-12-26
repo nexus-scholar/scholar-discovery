@@ -19,6 +19,7 @@ import (
 
 	"github.com/nexus-scholar/scholar-discovery/discovery"
 	"github.com/nexus-scholar/scholar-discovery/providers/httpx"
+	"github.com/nexus-scholar/scholar-discovery/providers/internal/identity"
 )
 
 const Key = "biorxiv"
@@ -481,9 +482,6 @@ func (e detailsEntry) record() discovery.Record {
 			record.URL += "v" + version
 		}
 	}
-	if record.ProviderID == "" && discovery.TitleKey(record.Title) != "" {
-		record.ProviderID = "biorxiv-" + discovery.TitleKey(record.Title)
-	}
 	// "NA" is upstream's not-published sentinel (as for Version above), so
 	// it is treated as absent rather than normalized into a DOI.
 	if published := discovery.NormalizeDOI(e.Published); published != "" && !strings.EqualFold(published, "NA") {
@@ -501,6 +499,7 @@ func (e detailsEntry) record() discovery.Record {
 		}
 		record.Metadata[Key]["license"] = license
 	}
+	identity.Fill(&record)
 	return record
 }
 

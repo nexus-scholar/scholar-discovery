@@ -17,6 +17,7 @@ import (
 
 	"github.com/nexus-scholar/scholar-discovery/discovery"
 	"github.com/nexus-scholar/scholar-discovery/providers/httpx"
+	"github.com/nexus-scholar/scholar-discovery/providers/internal/identity"
 )
 
 const Key = "arxiv"
@@ -421,9 +422,7 @@ func (e atomEntry) record() discovery.Record {
 	if record.ProviderID == "" {
 		record.ProviderID = record.DOI
 	}
-	if record.ProviderID == "" && discovery.TitleKey(record.Title) != "" {
-		record.ProviderID = "arxiv-" + discovery.TitleKey(record.Title)
-	}
+	identity.Fill(&record)
 	return record
 }
 

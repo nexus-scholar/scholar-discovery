@@ -884,3 +884,13 @@ func hasNote(notes []string, fragment string) bool {
 	}
 	return false
 }
+
+func TestFallbackDistinguishesSameTitle(t *testing.T) {
+	a := discovery.Record{Provider: Key, Title: "Study", Authors: []string{"Rossi"}}
+	b := discovery.Record{Provider: Key, Title: "Study", Authors: []string{"Chen"}}
+	finish(&a)
+	finish(&b)
+	if !strings.HasPrefix(a.ProviderID, "synthetic:sha256:") || !strings.HasPrefix(b.ProviderID, "synthetic:sha256:") || a.ProviderID == b.ProviderID {
+		t.Fatalf("unexpected fallback IDs %q and %q", a.ProviderID, b.ProviderID)
+	}
+}

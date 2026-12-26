@@ -16,6 +16,7 @@ import (
 
 	"github.com/nexus-scholar/scholar-discovery/discovery"
 	"github.com/nexus-scholar/scholar-discovery/providers/httpx"
+	"github.com/nexus-scholar/scholar-discovery/providers/internal/identity"
 )
 
 const Key = "semanticscholar"
@@ -286,9 +287,7 @@ func (item paper) record() discovery.Record {
 	if record.ProviderID == "" {
 		record.ProviderID = record.DOI
 	}
-	if record.ProviderID == "" {
-		record.ProviderID = "s2-" + discovery.TitleKey(record.Title)
-	}
+	identity.Fill(&record)
 	return record
 }
 

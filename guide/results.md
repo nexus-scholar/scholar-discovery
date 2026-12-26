@@ -48,9 +48,17 @@ Search and `Engine.Resolve` clean record text and limit retained fields. Check l
 
 Character limits count Unicode code points. The metadata limits also apply to built-in citation reads. Missing abstracts can reflect source omissions or reconstruction limits. Treat source text as untrusted. The engine screens URL schemes; validate the destination separately before following or displaying a link.
 
+## Recognize synthetic identifiers
+
+When both the native identifier and DOI are missing, Crossref, Semantic Scholar, arXiv, PubMed and bioRxiv can supply a `ProviderID` beginning with `synthetic:sha256:`. A usable title containing a letter or digit is required. Search notes disclose synthetic IDs and distinguish repeated fingerprints from repeated source identifiers.
+
+The fingerprint covers the mapped record before engine cleanup and size limits. Same-title records with different authors or years survive independently. Identical mapped records still count once per source, even when the original items differed in fields the adapter did not retain. A metadata change can produce a different fingerprint. Never use it for provider lookup or as proof of work identity.
+
+Earlier releases through v0.1.0 used title-only fallbacks. Keep old IDs with their original runs. Avoid joining them to new fingerprints by title. Native IDs and DOI fallbacks are unchanged. Crossref and Semantic Scholar no longer assign a prefix alone to an item with no ID, DOI or usable title.
+
 ## Review duplicates
 
-1. Within a leg, repeated source IDs and records without stable IDs are dropped with notes.
+1. Within a leg, the registered search source determines `Provider`. The engine notes conflicting source labels, clears incoming duplicate hints and drops missing or repeated IDs with notes. Repeats can occur on one page or across pages.
 2. At completion, `Record.Key()` uses a normalized DOI when present. Otherwise it uses a folded title and year. A missing year weakens this comparison. A record with a DOI and one without it can escape matching.
 3. Later matches remain in `result.Records` with `Duplicate` and `DuplicateOf`. `DuplicateCount` counts flagged records. The first occurrence follows plan order; it has no quality preference.
 
