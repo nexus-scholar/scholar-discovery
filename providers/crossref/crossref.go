@@ -17,6 +17,7 @@ import (
 
 	"github.com/nexus-scholar/scholar-discovery/discovery"
 	"github.com/nexus-scholar/scholar-discovery/providers/httpx"
+	"github.com/nexus-scholar/scholar-discovery/providers/internal/identity"
 )
 
 const Key = "crossref"
@@ -258,9 +259,7 @@ func (item crossrefItem) record() discovery.Record {
 	if record.URL == "" && record.DOI != "" {
 		record.URL = "https://doi.org/" + record.DOI
 	}
-	if record.ProviderID == "" {
-		record.ProviderID = "crossref-" + discovery.TitleKey(record.Title)
-	}
+	identity.Fill(&record)
 	return record
 }
 

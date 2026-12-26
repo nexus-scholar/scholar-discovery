@@ -297,7 +297,7 @@ func TestRunOversizedChunkAppliesDropRulesToBufferedRecords(t *testing.T) {
 	if !strings.Contains(notes, "dropped a record without a stable provider identifier") {
 		t.Fatalf("missing blank-ID drop note: %+v", result.Legs[0].Notes)
 	}
-	if !strings.Contains(notes, "dropped a provider record repeated across pages") {
+	if !strings.Contains(notes, "dropped a repeated provider identifier within this source") {
 		t.Fatalf("missing duplicate drop note: %+v", result.Legs[0].Notes)
 	}
 	if result.Legs[0].Status != LegComplete {

@@ -671,3 +671,11 @@ func TestFetchGuardsOversizedPage(t *testing.T) {
 		t.Fatalf("oversized feed remainder not reported as more: %+v", batch)
 	}
 }
+
+func TestFallbackDistinguishesSameTitle(t *testing.T) {
+	a := atomEntry{Title: "Study", Authors: []atomAuthor{{Name: "Rossi"}}}.record()
+	b := atomEntry{Title: "Study", Authors: []atomAuthor{{Name: "Chen"}}}.record()
+	if !strings.HasPrefix(a.ProviderID, "synthetic:sha256:") || !strings.HasPrefix(b.ProviderID, "synthetic:sha256:") || a.ProviderID == b.ProviderID {
+		t.Fatalf("unexpected fallback IDs %q and %q", a.ProviderID, b.ProviderID)
+	}
+}

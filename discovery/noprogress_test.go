@@ -146,7 +146,7 @@ func TestRunLegStopsOnAllDuplicatePages(t *testing.T) {
 	if !noProgressNoteContains(result, "no accepted progress for 3 consecutive pages") {
 		t.Fatalf("notes = %v, want a no-progress note", result.Legs[0].Notes)
 	}
-	if !noProgressNoteContains(result, "dropped a provider record repeated across pages") {
+	if !noProgressNoteContains(result, "dropped a repeated provider identifier within this source") {
 		t.Fatalf("notes = %v, want the repeated-record note", result.Legs[0].Notes)
 	}
 }

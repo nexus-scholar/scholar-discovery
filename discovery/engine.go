@@ -1119,8 +1119,14 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			// is only controls/whitespace is dropped as identifier-less
 			// and dedupe keys on the stored identity.
 			record = sanitizeRecordFields(record)
-			if record.Provider == "" {
-				record.Provider = leg.Provider
+			if record.Provider != "" && record.Provider != leg.Provider {
+				result.Notes = appendNote(result.Notes, "corrected a conflicting record provider to the search source")
+			}
+			record.Provider = leg.Provider
+			record.Duplicate, record.DuplicateOf = false, ""
+			synthetic := strings.HasPrefix(record.ProviderID, "synthetic:sha256:")
+			if synthetic {
+				result.Notes = appendNote(result.Notes, "used a synthetic record fingerprint because the source identifier and DOI were missing")
 			}
 			if strings.TrimSpace(record.ProviderID) == "" {
 				result.Notes = appendNote(result.Notes, "dropped a record without a stable provider identifier")
@@ -1134,7 +1140,11 @@ func (e *Engine) runLeg(ctx context.Context, provider Provider, leg PlannedLeg, 
 			}
 			identity := record.Provider + ":" + record.ProviderID
 			if seenIDs[identity] {
-				result.Notes = appendNote(result.Notes, "dropped a provider record repeated across pages")
+				note := "dropped a repeated provider identifier within this source"
+				if synthetic {
+					note = "dropped a repeated synthetic fingerprint within this source"
+				}
+				result.Notes = appendNote(result.Notes, note)
 				continue
 			}
 			seenIDs[identity] = true

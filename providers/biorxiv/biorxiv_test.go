@@ -761,3 +761,11 @@ func TestFetchPageFilledExactlyAtCeilingReportsNoMore(t *testing.T) {
 		t.Fatalf("warnings = %+v, want the scanned-offset ceiling warning", batch.Warnings)
 	}
 }
+
+func TestFallbackDistinguishesSameTitle(t *testing.T) {
+	a := detailsEntry{Title: "Study", Authors: "Rossi"}.record()
+	b := detailsEntry{Title: "Study", Authors: "Chen"}.record()
+	if !strings.HasPrefix(a.ProviderID, "synthetic:sha256:") || !strings.HasPrefix(b.ProviderID, "synthetic:sha256:") || a.ProviderID == b.ProviderID {
+		t.Fatalf("unexpected fallback IDs %q and %q", a.ProviderID, b.ProviderID)
+	}
+}
