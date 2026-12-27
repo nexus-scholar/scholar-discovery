@@ -1,13 +1,12 @@
 # Changelog
 
-Notable changes to this library, newest first within the unreleased
-section. Entries describe merged changes that are not yet part of a
-tagged release, plus the pending v1 freeze pass described last. Earlier
-releases will get their own sections when tagged.
+## [v0.1.1](https://github.com/nexus-scholar/scholar-discovery/releases/tag/v0.1.1)
 
-## Unreleased
+Records with matching titles can now remain distinct when a provider supplies neither a native identifier nor a DOI. See [synthetic identifiers](guide/results.md#recognize-synthetic-identifiers) before comparing stored runs across versions.
 
-### v1 freeze pass (issue [#33](https://github.com/nexus-scholar/scholar-discovery/issues/33))
+## v0.1.0
+
+### Plan schema and compatibility (issue [#33](https://github.com/nexus-scholar/scholar-discovery/issues/33))
 
 - **Schema version.** `Plan` gains `SchemaVersion int`
   (`json:"schema_version"`), stamped `1` by `Plan` and included in the
@@ -112,7 +111,7 @@ releases will get their own sections when tagged.
     Unsupported `Types`/`Sort` values are now validation errors instead
     of being passed through silently.
 
-### Deferred items ([#17](https://github.com/nexus-scholar/scholar-discovery/pull/17))
+### Progress events and provider retries ([#17](https://github.com/nexus-scholar/scholar-discovery/pull/17))
 
 - `Progress.Event` was added (`json:"event"`, value `ProgressPage` —
   `"page"`); the older `Progress` fields kept their then-existing

@@ -6,13 +6,7 @@
 //
 //	go test ./providers/openalex/ -run '^$' -fuzz FuzzRebuildAbstract -fuzztime 30s
 //
-// KNOWN P0-1 (docs/PRODUCTION-AUDIT-2026-12.md): on the audited tree
-// rebuildAbstract sizes its slice by the largest provider position, so a
-// ~1e9 position forces a huge allocation. Seeds here are therefore benign
-// only until the parallel fix lands; do not add a huge-position seed, or
-// plain `go test` would hang/OOM pre-fix. Positions are otherwise passed
-// through unclamped on purpose, so manual fuzzing can find a regression,
-// and the length invariant below is the bound the fix must satisfy.
+// Pass positions through unchanged to test the output length bound.
 package openalex
 
 import (

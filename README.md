@@ -80,7 +80,7 @@ Use `Request.Strict` to [check requested filters during planning](guide/queries.
 
 ## Contributor resources
 
-[Contributing](CONTRIBUTING.md) · [Design and maintenance](docs/README.md) · [Repository instructions](AGENTS.md)
+[Contributing](CONTRIBUTING.md) · [Adapter contracts](docs/PROVIDERS.md) · [Changelog](CHANGELOG.md)
 
 ## License
 
