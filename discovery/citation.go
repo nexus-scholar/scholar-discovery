@@ -118,10 +118,10 @@ func (b *CitationBatch) Warn(note string) {
 // check the capability for the requested direction; a provider that cannot
 // chase is skipped, never recorded as a failed leg.
 //
-// In v1, citation traversal is in scope only as this direct-call surface:
+// Citation traversal uses a direct-call interface.
 // Engine.PlanCitations plans legs offline and the caller drives
 // CitationPage itself, with caller-owned bounds (the engine never executes
-// citation runs). See docs/V1-SPEC.md.
+// citation runs).
 type CitationProvider interface {
 	CitationPage(context.Context, CitationRequest, Cursor, int) (CitationBatch, error)
 }
