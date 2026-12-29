@@ -286,6 +286,20 @@ func (p *Provider) Fetch(ctx context.Context, translated discovery.TranslatedQue
 		return discovery.Batch{}, invalidResponse("PubMed returned no article details for the requested identifiers")
 	}
 	batch.Warnings = append(batch.Warnings, detailWarnings...)
+	// ESearch owns the page order. EFetch may shuffle records and XML
+	// decoding separates articles from books. Keep unmatched details last.
+	rank := make(map[string]int, len(ids))
+	for i := len(ids) - 1; i >= 0; i-- {
+		rank[ids[i]] = i
+	}
+	sort.SliceStable(records, func(i, j int) bool {
+		a, okA := rank[records[i].ProviderID]
+		b, okB := rank[records[j].ProviderID]
+		if okA != okB {
+			return okA
+		}
+		return a < b
+	})
 	batch.Records = records
 	batch.Next = discovery.Cursor{Offset: start + len(ids)}
 	batch.HasMore = start+len(ids) < total

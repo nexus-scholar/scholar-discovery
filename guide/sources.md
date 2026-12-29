@@ -49,4 +49,6 @@ For example, `Types: []string{"article", "review"}` asks for either type. Crossr
 
 Sorting applies **within each source**. Final records follow plan order, then source page order. For a combined timeline, sort records in your application and keep unknown years visible. Citation counts vary by index; a high rank alone says little about study quality.
 
+PubMed keeps each page in ESearch order, including when EFetch mixes books and journal articles. Details with unrequested PMIDs follow the ranked records.
+
 **Next:** [Configure live access →](configuration.md)
